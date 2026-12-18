@@ -1,0 +1,22 @@
+# Python caches
+__pycache__/
+*.py[cod]
+
+# Build intermediates / link artifacts / logs
+*.pdb
+*.exp
+*.lib
+*.ilk
+*.log
+*.tmp
+build/*
+!build/build.cmd
+tests/*.exe
+*.obj
+
+# Scratch / research work (never committed)
+_work/
+
+# OS / editor
+.DS_Store
+Thumbs.db
