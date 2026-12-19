@@ -1,11 +1,11 @@
--- F4 spawn/enable hotkey and its menu action call the same path: turn Katana
+-- F9 spawn/enable hotkey and its menu action call the same path: turn Katana
 -- mode on and request/equip the Machete carrier.
 
 local T = require("vise_test")
 
 local CARRIER = 0xED6E6008
 
-T.test("F4 enables the Katana once: equips an owned carrier directly and does not repeat", function()
+T.test("F9 enables the Katana once: equips an owned carrier directly and does not repeat", function()
     T.fake("PLAYER::PLAYER_PED_ID", "h", 7)
     T.fake("ENTITY::DOES_ENTITY_EXIST", "b", true)
     T.fake("ENTITY::IS_ENTITY_DEAD", "b", false)
@@ -21,7 +21,7 @@ T.test("F4 enables the Katana once: equips an owned carrier directly and does no
     T.wait(120) -- auto-grant sees the weapon as already owned; no request
     T.equal(#T.calls("VISE::_GIVE_ITEM_TO_PED", "h,u32,i32"), 0)
 
-    T.press("F4")
+    T.press("F9")
     T.wait(120)
     T.equal(#T.calls("VISE::_GIVE_ITEM_TO_PED", "h,u32,i32"), 0, "owned carrier skips the async give helper")
     local eq = T.calls("WEAPON::SET_CURRENT_PED_WEAPON", "h,u32,b,i32,b,b,i32")
@@ -29,6 +29,6 @@ T.test("F4 enables the Katana once: equips an owned carrier directly and does no
     T.equal(eq[1][2], CARRIER)
     T.equal(eq[1][3], true)
 
-    T.wait(200) -- F4 press was one tick; no repeated requests
+    T.wait(200) -- F9 press was one tick; no repeated requests
     T.equal(#T.calls("WEAPON::SET_CURRENT_PED_WEAPON", "h,u32,b,i32,b,b,i32"), 1)
 end)

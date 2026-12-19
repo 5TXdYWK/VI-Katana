@@ -25,6 +25,7 @@
 // subfolders such as "my_pack/attack_right"). Sounds are played by the controller via vise.audio.
 
 #include <vise.hpp>
+#include <intrin.h>
 
 #include "pose_core.hpp"
 #include "trace_core.hpp"
@@ -60,11 +61,34 @@ constexpr uint8_t kClothJobStart[] = {0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 
 constexpr uint64_t kExprJobRva = 0x0435EC20u;
 constexpr uint8_t kExprJobStart[] = {0x41, 0x57, 0x41, 0x56, 0x41, 0x54, 0x56, 0x57, 0x53, 0x48, 0x83, 0xEC};
 constexpr uint64_t kSkelCompIdxRva = 0x0AB7F600u;
+struct GameFn {
+    uint64_t rva;
+    uint8_t start[10];
+};
 // Ped weapon dismemberment chance lookup (single caller: 0x26D8971 inside the weapon-hit
 // response). float (const void* context, const void* weaponKey, float incomingDamage).
 constexpr uint64_t kDismemberChanceRva = 0x01ACEE60u;
 constexpr uint8_t kDismemberChanceStart[] = {0x48, 0x83, 0xEC, 0x38, 0xC5, 0xF8, 0x29,
                                              0x74, 0x24, 0x20, 0xC5, 0xF8, 0x28, 0xF2};
+// Raw ped pool pointer slot + game helpers (verified 1.0.2.1): entity lookup by 32-bit handle
+// (also used inside the damage-response code to resolve the instigator ped) and CPed* -> 16-byte
+// script entity handle for analytic ped-capsule blade contacts.
+constexpr uint64_t kRawPedPoolRva = 0x0ABB6918u;
+constexpr GameFn kAttackerFromHandle{0x0167EE90u, {0x81, 0xF9, 0xFF, 0xFF, 0x01, 0x00, 0x74, 0x38, 0x48, 0x8B}};
+constexpr GameFn kPedToHandle{0x002A6520u, {0x41, 0x56, 0x56, 0x57, 0x53, 0x48, 0x83, 0xEC, 0x38, 0xC5}};
+// Full-limb-mask patch (GoreVI 0.6 "FullLimbs", verified against 1.0.2.1): at 0x026D8BD8
+// `and rdx,[rcx+0x60]` -> `mov rdx,[rcx+0x60]`, so vanilla's restrictive per-weapon limb mask
+// no longer intersects the dismemberment event mask. Build-locked, exact-byte checked.
+constexpr uint64_t kFullLimbsRva = 0x026D8BD8u;
+constexpr uint64_t kFullLimbsContextRva = 0x026D8BA0u;
+constexpr uint8_t kFullLimbsContext[0x42] = {
+    0x48, 0xC7, 0xC2, 0x07, 0x80, 0xFF, 0xFF, 0x84, 0xC0, 0x75, 0x26, 0x4C, 0x89, 0xF1, 0xE8, 0x1D,
+    0x78, 0x00, 0x00, 0x48, 0xC7, 0xC2, 0x4F, 0x92, 0xFF, 0xFF, 0x84, 0xC0, 0x75, 0x13, 0x4C, 0x89,
+    0xF1, 0xE8, 0x1A, 0x78, 0x00, 0x00, 0x48, 0xC7, 0xC2, 0xDF, 0xB6, 0xFF, 0xFF, 0x84, 0xC0, 0x75,
+    0x11, 0x48, 0x8D, 0x8C, 0x24, 0xE0, 0x00, 0x00, 0x00, 0x48, 0x23, 0x51, 0x60, 0xE8, 0x6E, 0x5F,
+    0xDD, 0xFF};
+constexpr uint8_t kFullLimbsExpected[8] = {0x00, 0x48, 0x23, 0x51, 0x60, 0xE8, 0x6E, 0x5F};
+constexpr uint8_t kFullLimbsCode[8] = {0x00, 0x48, 0x8B, 0x51, 0x60, 0xE8, 0x6E, 0x5F};
 
 // Verified GTA VI 1.0.2.1 native hashes (VISE profiles/natives.1.0.2.1.json), invoked through the
 // VISE host on the script tick thread to advance the ped capsule by a clip's root-motion curve.
@@ -102,16 +126,34 @@ struct TraceSlot {
     bool prev_valid = false;
     std::vector<vise::Vec3> prev;     // previous tick's world sample positions (same size as samples)
     vise::Vec3 prev_anchor[3]{};      // previous tick's prop origin, +X anchor, +Y anchor (world)
-    std::vector<std::string> hit_keys; // per-window dedupe keys (entity bytes or world cell)
+    std::vector<vise::Vec3> dense;    // densified prop-local edge polyline (<= 5 cm gaps)
+    std::vector<int> dense_src;       // source sample index of each dense point
+    struct NearbyPed {
+        uint8_t handle[16]{};
+        uintptr_t cped = 0;
+        float x = 0.0f, y = 0.0f, z = 0.0f;
+    };
+    std::vector<NearbyPed> peds;      // nearby live peds for the analytic capsule sweep
+    uint64_t peds_refresh_ms = 0;
+    std::vector<std::string> hit_keys; // per-window dedupe keys (ped address bytes, handle bytes or world cell)
     int events = 0;
+    int world_events = 0;
+    int world_capped = 0;
     double last_wall = 0.0;
+    float last_clip_t = 0.0f;
     int probes = 0;
     int hits = 0;
     int windows = 0;
-};
-struct GameFn {
-    uint64_t rva;
-    uint8_t start[10];
+    // per-window diagnostics
+    int ticks = 0;
+    int status_bad = 0;
+    int max_deg = 0;
+    int capped_ticks = 0;
+    int wrap_ambiguous = 0;
+    int ped_engine = 0;
+    int ped_capsule = 0;
+    int dropped = 0;
+    int stale_ticks = 0;
 };
 constexpr GameFn kHandleToEntity{0x0526E340u, {0x56, 0x48, 0x83, 0xEC, 0x20, 0xE8, 0x86, 0x8F, 0x1C, 0xFB}};
 constexpr GameFn kPedSkeleton{0x04E258A0u, {0x56, 0x48, 0x83, 0xEC, 0x20, 0x48, 0x89, 0xCE, 0xE8, 0x43}};
@@ -126,9 +168,19 @@ using PedSkeletonFn = void*(void* ped);
 using BoneIndexFn = int(void* ped, uint32_t tag);
 using ParentOfFn = int(void* state, int bone);
 using DismemberChanceFn = float(const void* context, const void* weapon_key, float incoming);
+using AttackerLookupFn = void*(uint32_t handle);
+using PedToHandleFn = void*(void* ped, void* out16, int mode);
 
 // ---- temporary hit-reaction instrumentation (remove after live diagnosis) -----------------------
 void plog(vise_log_level_t lvl, const char* fmt, ...);
+bool trace_hit_armed();
+bool trace_hit_victim_matches(void* victim);
+void trace_hit_set_attacker(void* attacker);
+void trace_hit_consume();
+void* trace_attacker_lookup(uint32_t handle);
+float trace_hit_speed();
+bool trace_hit_power();
+void trace_hit_pos(float& x, float& y, float& z);
 constexpr uint64_t kDbgHitResponseRva = 0x01F9ED70u;
 constexpr uint8_t kDbgHitResponseStart[] = {0x56, 0x57, 0x48, 0x81, 0xEC, 0x88, 0x00, 0x00, 0x00, 0x48, 0x89, 0xCF};
 constexpr uint64_t kDbgWeaponEventRva = 0x02B831E0u;
@@ -147,18 +199,56 @@ using DbgHitCheckFn = void(void* ped, void* dmg, void* hit24);
 using DbgPedEventFn = int32_t(void* ped, void* ev);
 using DbgReaction620Fn = void(void* ped, void* params);
 using DbgReaction7c0Fn = void(uint32_t ped_index, void* params);
+using DbgGateFn = void(void* dmg);
+using DbgGate2Fn = void(void* comp, void* dmg);
+using DbgResolveFn = int32_t(uint64_t handle, void* out);
+using DbgPostHitFn = void(void* a, void* b);
+using DbgStockHitFn = void(void* a, void* b, void* c);
+using DbgDavFn = int8_t(void* a, void* b);
+using DbgWeaponRespFn = int8_t(void* a, void* ped, void* c);
+constexpr uint64_t kDbgStockHitRva = 0x04BBD8D0u;
+constexpr uint8_t kDbgStockHitStart[] = {0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54, 0x56, 0x57, 0x55, 0x53, 0x48, 0x81, 0xEC, 0xF8};
+constexpr uint64_t kDbgDavRva = 0x0172B5C0u;
+constexpr uint8_t kDbgDavStart[] = {0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54, 0x56, 0x57, 0x55, 0x53, 0x48, 0x81, 0xEC, 0x38};
+// Per-hit stagger/impulse apply called from 0x1C06840: void(hit, victim CPed*, dmg struct).
+constexpr uint64_t kDbgStaggerRva = 0x01DBBB10u;
+constexpr uint8_t kDbgStaggerStart[] = {0x41, 0x56, 0x56, 0x57, 0x53, 0x48, 0x83, 0xEC, 0x28, 0x48, 0x85, 0xD2};
+using DbgStaggerFn = void(void* hit, void* victim, void* dmg);
+constexpr uint64_t kDbgWeaponRespRva = 0x026CF4A0u;
+constexpr uint8_t kDbgWeaponRespStart[] = {0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54, 0x56, 0x57, 0x55, 0x53, 0x48, 0x81, 0xEC, 0xA8};
+constexpr uint64_t kDbgGateRva = 0x05B165D0u;
+constexpr uint8_t kDbgGateStart[] = {0x56, 0x48, 0x83, 0xEC, 0x20, 0x48, 0x89, 0xCE, 0x8B, 0x49, 0x48, 0x48, 0x8B, 0x15, 0x66, 0x8D};
+constexpr uint64_t kDbgGate2Rva = 0x05B16650u;
+constexpr uint8_t kDbgGate2Start[] = {0x56, 0x57, 0x53, 0x48, 0x83, 0xEC, 0x70, 0xC5, 0x78, 0x29, 0x4C, 0x24, 0x60};
+constexpr uint64_t kDbgResolveRva = 0x013ADB80u;
+constexpr uint8_t kDbgResolveStart[] = {0x41, 0x57, 0x41, 0x56, 0x56, 0x57, 0x55, 0x53, 0x48, 0x81, 0xEC, 0xB8, 0x00, 0x00, 0x00, 0x48};
+constexpr uint64_t kDbgPostA0Rva = 0x0161DAD0u;
+constexpr uint8_t kDbgPostA0Start[] = {0x56, 0x57, 0x48, 0x83, 0xEC, 0x48, 0xF6, 0x41, 0x58, 0x01, 0x75, 0x4A, 0x8B, 0x41, 0x64, 0x48};
+constexpr uint64_t kDbgPostB0Rva = 0x01C06840u;
+constexpr uint8_t kDbgPostB0Start[] = {0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54, 0x56, 0x57, 0x55, 0x53, 0x48, 0x81, 0xEC, 0xB8};
 DbgHitResponseFn* g_dbg_hit_response_original = nullptr;
 DbgWeaponEventFn* g_dbg_weapon_event_original = nullptr;
 DbgHitCheckFn* g_dbg_hit_check_original = nullptr;
 DbgPedEventFn* g_dbg_ped_event_original = nullptr;
 DbgReaction620Fn* g_dbg_reaction620_original = nullptr;
 DbgReaction7c0Fn* g_dbg_reaction7c0_original = nullptr;
-std::atomic<uint64_t> g_dbg_until_ms{0};
-std::atomic<uint32_t> g_dbg_hit_n{0}, g_dbg_check_n{0}, g_dbg_event_n{0}, g_dbg_r620_n{0}, g_dbg_r7c0_n{0}, g_dbg_weapon_n{0};
+DbgGateFn* g_dbg_gate_original = nullptr;
+DbgGate2Fn* g_dbg_gate2_original = nullptr;
+DbgResolveFn* g_dbg_resolve_original = nullptr;
+DbgPostHitFn* g_dbg_post_a0_original = nullptr;
+DbgPostHitFn* g_dbg_post_b0_original = nullptr;
+DbgStockHitFn* g_dbg_stock_hit_original = nullptr;
+DbgDavFn* g_dbg_dav_original = nullptr;
+DbgWeaponRespFn* g_dbg_weapon_resp_original = nullptr;
+DbgStaggerFn* g_dbg_stagger_original = nullptr;
+uint64_t g_dbg_until_ms = 0;
+std::atomic<uint32_t> g_dbg_hit_n{0}, g_dbg_check_n{0}, g_dbg_event_n{0}, g_dbg_r620_n{0}, g_dbg_r7c0_n{0}, g_dbg_weapon_n{0},
+    g_dbg_gate_n{0}, g_dbg_gate2_n{0}, g_dbg_resolve_n{0}, g_dbg_post_a0_n{0}, g_dbg_post_b0_n{0}, g_dbg_stock_n{0},
+    g_dbg_dav_n{0}, g_dbg_wresp_n{0}, g_dbg_stagger_n{0}, g_dbg_stagger_forced_n{0};
 
 bool dbg_recent()
 {
-    return GetTickCount64() <= g_dbg_until_ms.load(std::memory_order_relaxed);
+    return GetTickCount64() <= g_dbg_until_ms;
 }
 int dbg_ped_index(const void* ped)
 {
@@ -167,7 +257,7 @@ int dbg_ped_index(const void* ped)
 
 void dbg_on_hit_response(void* hit, void* ped, void* source, uint64_t flags, uint32_t a5, uint64_t a6, uint64_t a7)
 {
-    g_dbg_until_ms.store(GetTickCount64() + 2500, std::memory_order_relaxed);
+    g_dbg_until_ms = GetTickCount64() + 2500;
     if (g_dbg_hit_n.fetch_add(1, std::memory_order_relaxed) < 200) {
         const uint8_t* h = static_cast<const uint8_t*>(hit);
         const uint64_t h18 = h ? *reinterpret_cast<const uint64_t*>(h + 0x18) : 0;
@@ -206,7 +296,7 @@ void dbg_on_hit_check(void* ped, void* dmg, void* hit24)
     const uint64_t d48 = *reinterpret_cast<const uint64_t*>(d + 0x48);
     if (g_dbg_hit_check_original)
         g_dbg_hit_check_original(ped, dmg, hit24);
-    if (g_dbg_check_n.fetch_add(1, std::memory_order_relaxed) < 200) {
+    if (g_dbg_check_n.fetch_add(1, std::memory_order_relaxed) < 400) {
         plog(VISE_LOG_INFO,
              "vi-katana dbg: hitcheck ped=%d flags=0x%llx h18=0x%llx d8=%02x d9=%02x da=%02x dc=%02x dd=%02x d14=%.3f d1c=%.3f d48=0x%llx -> dd=%02x(bit20=%d)",
              dbg_ped_index(ped), static_cast<unsigned long long>(h10), static_cast<unsigned long long>(h18), d8, d9, da, dc,
@@ -218,23 +308,25 @@ int32_t dbg_on_ped_event(void* ped, void* ev)
 {
     const uint8_t* e = static_cast<const uint8_t*>(ev);
     const uint32_t type = e ? *reinterpret_cast<const uint32_t*>(e + 0x10) : 0;
-    const bool interesting = type == 662 || type == 39 || type == 160 || type == 165 || type == 259 || type == 260 ||
-                             type == 621 || type == 641 || type == 642 || type == 258 || type == 235;
-    const bool log = e && interesting && (dbg_recent() || type == 662);
+    const bool interesting = type == 0xad || type == 662 || type == 39 || type == 160 || type == 165 || type == 259 ||
+                             type == 260 || type == 621 || type == 641 || type == 642 || type == 258 || type == 235;
+    const bool log = e && interesting;
     if (log && g_dbg_event_n.fetch_add(1, std::memory_order_relaxed) < 200) {
-        plog(VISE_LOG_INFO, "vi-katana dbg: pedevent ped=%d type=%u recent=%d e_c0=%08x e_d0=%08x", dbg_ped_index(ped),
-             type, dbg_recent() ? 1 : 0, *reinterpret_cast<const uint32_t*>(e + 0xc0),
-             *reinterpret_cast<const uint32_t*>(e + 0xd0));
+        plog(VISE_LOG_INFO, "vi-katana dbg: pedevent ped=%d type=%u caller=0x%llx e_c0=%08x e_d0=%08x",
+             dbg_ped_index(ped), type, reinterpret_cast<unsigned long long>(_ReturnAddress()),
+             *reinterpret_cast<const uint32_t*>(e + 0xc0), *reinterpret_cast<const uint32_t*>(e + 0xd0));
     }
     return g_dbg_ped_event_original ? g_dbg_ped_event_original(ped, ev) : 0;
 }
 
 void dbg_on_reaction620(void* ped, void* params)
 {
-    if (dbg_recent() && g_dbg_r620_n.fetch_add(1, std::memory_order_relaxed) < 200) {
+    if (g_dbg_r620_n.fetch_add(1, std::memory_order_relaxed) < 200) {
         const uint8_t* p = static_cast<const uint8_t*>(params);
-        plog(VISE_LOG_INFO, "vi-katana dbg: r620 ped=%d p0=%u a1=%.3f a2=%.3f zone=%u class=%u b1d=%u b1f=%u p20=%u",
-             dbg_ped_index(ped), *reinterpret_cast<const uint32_t*>(p), *reinterpret_cast<const float*>(p + 4),
+        plog(VISE_LOG_INFO,
+             "vi-katana dbg: r620 caller=0x%llx ped=%d p0=%u a1=%.3f a2=%.3f zone=%u class=%u b1d=%u b1f=%u p20=%u",
+             reinterpret_cast<unsigned long long>(_ReturnAddress()), dbg_ped_index(ped),
+             *reinterpret_cast<const uint32_t*>(p), *reinterpret_cast<const float*>(p + 4),
              *reinterpret_cast<const float*>(p + 8), *reinterpret_cast<const uint32_t*>(p + 0xc),
              *reinterpret_cast<const uint32_t*>(p + 0x18), p[0x1d], p[0x1f], *reinterpret_cast<const uint32_t*>(p + 0x20));
     }
@@ -244,13 +336,267 @@ void dbg_on_reaction620(void* ped, void* params)
 
 void dbg_on_reaction7c0(uint32_t ped_index, void* params)
 {
-    if (dbg_recent() && g_dbg_r7c0_n.fetch_add(1, std::memory_order_relaxed) < 200) {
+    if (g_dbg_r7c0_n.fetch_add(1, std::memory_order_relaxed) < 200) {
         const uint8_t* p = static_cast<const uint8_t*>(params);
         plog(VISE_LOG_INFO, "vi-katana dbg: r7c0 ped=%u b0=%u b1=%u f4=%.3f f8=%.3f", ped_index, p[0], p[1],
              *reinterpret_cast<const float*>(p + 4), *reinterpret_cast<const float*>(p + 8));
     }
     if (g_dbg_reaction7c0_original)
         g_dbg_reaction7c0_original(ped_index, params);
+}
+
+void dbg_on_gate(void* dmg)
+{
+    const uint8_t* d = static_cast<const uint8_t*>(dmg);
+    const uint8_t before = d[0xd];
+    if (g_dbg_gate_n.fetch_add(1, std::memory_order_relaxed) < 100)
+        plog(VISE_LOG_INFO, "vi-katana dbg: gate165d0 enter dmg=0x%llx d8=%02x dd=%02x d48=0x%llx",
+             reinterpret_cast<unsigned long long>(dmg), d[8], before, static_cast<unsigned long long>(*reinterpret_cast<const uint64_t*>(d + 0x48)));
+    if (g_dbg_gate_original)
+        g_dbg_gate_original(dmg);
+    if (before != d[0xd] && g_dbg_gate_n.load(std::memory_order_relaxed) <= 100)
+        plog(VISE_LOG_INFO, "vi-katana dbg: gate165d0 changed dd=%02x (bit20=%d)", d[0xd], (d[0xd] & 0x20) ? 1 : 0);
+}
+
+void dbg_on_gate2(void* comp, void* dmg)
+{
+    const uint8_t* d = static_cast<const uint8_t*>(dmg);
+    const uint8_t before = d[0xd];
+    if (g_dbg_gate2_n.fetch_add(1, std::memory_order_relaxed) < 100)
+        plog(VISE_LOG_INFO, "vi-katana dbg: gate16650 enter comp=0x%llx dmg=0x%llx dd=%02x d14=%.3f d1c=%.3f d48=0x%llx",
+             reinterpret_cast<unsigned long long>(comp), reinterpret_cast<unsigned long long>(dmg), before,
+             *reinterpret_cast<const float*>(d + 0x14), *reinterpret_cast<const float*>(d + 0x1c),
+             static_cast<unsigned long long>(*reinterpret_cast<const uint64_t*>(d + 0x48)));
+    if (g_dbg_gate2_original)
+        g_dbg_gate2_original(comp, dmg);
+    if (before != d[0xd] && g_dbg_gate2_n.load(std::memory_order_relaxed) <= 100)
+        plog(VISE_LOG_INFO, "vi-katana dbg: gate16650 changed dd=%02x (bit20=%d)", d[0xd], (d[0xd] & 0x20) ? 1 : 0);
+}
+
+int32_t dbg_on_resolve(uint64_t handle, void* out)
+{
+    const int32_t r = g_dbg_resolve_original ? g_dbg_resolve_original(handle, out) : 6;
+    if (handle != 0xffffffff00000000ull &&
+        g_dbg_resolve_n.fetch_add(1, std::memory_order_relaxed) < 300) {
+        const uint8_t* o = static_cast<const uint8_t*>(out);
+        plog(VISE_LOG_INFO, "vi-katana dbg: resolve1380 handle=0x%llx -> %d out0=0x%llx out4=0x%llx",
+             static_cast<unsigned long long>(handle), r,
+             o ? static_cast<unsigned long long>(*reinterpret_cast<const uint64_t*>(o)) : 0ull,
+             o ? static_cast<unsigned long long>(*reinterpret_cast<const uint64_t*>(o + 8)) : 0ull);
+    }
+    return r;
+}
+
+void dbg_on_post_a0(void* a, void* b)
+{
+    if (g_dbg_post_a0_n.fetch_add(1, std::memory_order_relaxed) < 200)
+        plog(VISE_LOG_INFO, "vi-katana dbg: post161dad0 a=0x%llx b=0x%llx",
+             reinterpret_cast<unsigned long long>(a), reinterpret_cast<unsigned long long>(b));
+    if (g_dbg_post_a0_original)
+        g_dbg_post_a0_original(a, b);
+}
+
+void dbg_on_post_b0(void* a, void* b)
+{
+    if (g_dbg_post_b0_n.fetch_add(1, std::memory_order_relaxed) < 200)
+        plog(VISE_LOG_INFO, "vi-katana dbg: post1c06840 a=0x%llx b=0x%llx",
+             reinterpret_cast<unsigned long long>(a), reinterpret_cast<unsigned long long>(b));
+    if (g_dbg_post_b0_original)
+        g_dbg_post_b0_original(a, b);
+}
+
+void dbg_on_stock_hit(void* a, void* b, void* c)
+{
+    if (g_dbg_stock_n.fetch_add(1, std::memory_order_relaxed) < 200) {
+        const uint8_t* p = static_cast<const uint8_t*>(a);
+        plog(VISE_LOG_INFO,
+             "vi-katana dbg: stockhit caller=0x%llx ev=0x%llx b=0x%llx c=0x%llx f230=%02x p228=0x%llx p1f8=%08x p160=%02x",
+             reinterpret_cast<unsigned long long>(_ReturnAddress()), reinterpret_cast<unsigned long long>(a),
+             reinterpret_cast<unsigned long long>(b), reinterpret_cast<unsigned long long>(c),
+             p ? p[0x230] : 0, p ? static_cast<unsigned long long>(*reinterpret_cast<const uint64_t*>(p + 0x228)) : 0ull,
+             p ? *reinterpret_cast<const uint32_t*>(p + 0x1f8) : 0, p ? p[0x160] : 0);
+    }
+    if (g_dbg_stock_hit_original)
+        g_dbg_stock_hit_original(a, b, c);
+}
+
+void* seh_attacker_lookup(AttackerLookupFn* fn, uint32_t handle)
+{
+    __try {
+        return (fn && handle != 0u) ? fn(handle) : nullptr;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return nullptr;
+    }
+}
+
+struct AttackerFields {
+    float f0 = 0.0f, f8 = 0.0f, f1a4 = 0.0f, f13c = 0.0f;
+    float f1f8 = 0.0f;
+    uint32_t w130 = 0, w134 = 0, w230 = 0, w160 = 0;
+    uint64_t w1e0 = 0;
+    int idx = -1;
+    bool ok = false;
+};
+AttackerFields seh_attacker_fields(const void* ped)
+{
+    AttackerFields f{};
+    __try {
+        if (ped) {
+            const uint8_t* p = static_cast<const uint8_t*>(ped);
+            f.idx = *reinterpret_cast<const int*>(p + 0x9c);
+            f.f0 = *reinterpret_cast<const float*>(p + 0xa0);
+            f.f8 = *reinterpret_cast<const float*>(p + 0xa8);
+            f.w130 = *reinterpret_cast<const uint32_t*>(p + 0x130);
+            f.w134 = *reinterpret_cast<const uint32_t*>(p + 0x134);
+            f.f13c = *reinterpret_cast<const float*>(p + 0x13c);
+            f.w160 = *reinterpret_cast<const uint32_t*>(p + 0x160);
+            f.f1a4 = *reinterpret_cast<const float*>(p + 0x1a4);
+            f.w1e0 = *reinterpret_cast<const uint64_t*>(p + 0x1e0);
+            f.f1f8 = *reinterpret_cast<const float*>(p + 0x1f8);
+            f.w230 = *reinterpret_cast<const uint32_t*>(p + 0x230);
+            f.ok = true;
+        }
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        f.ok = false;
+    }
+    return f;
+}
+
+// 0x0172B5C0 prepares the damage struct from the hit descriptor. For our own trace-hit
+// APPLY_DAMAGE_TO_PED event (armed synchronously right before the script call), give the
+// descriptor the stock-melee flag set so the engine response (0x0161DAD0 / 0x01C06840 /
+// 0x026D7BA0 and the dismember roll) runs. Do NOT synthesize p28/p30 (hit+0x28/+0x30):
+// 0x128F2D0 walks the attacker hit-list at [p28+0x1ac]/[p28+0x1b0], which is only populated
+// for a real melee attack; for a scripted trace hit it dereferences garbage and crashes.
+int8_t dbg_on_dav(void* hit, void* dmg)
+{
+    uint8_t* h = static_cast<uint8_t*>(hit);
+    const uint64_t f0 = h ? *reinterpret_cast<const uint64_t*>(h + 0x10) : 0;
+    bool patched = false;
+    void* attacker = nullptr;
+    float orig40 = 0.0f, orig44 = 0.0f, fix40 = 0.0f;
+    if (h) {
+        std::memcpy(&orig40, h + 0x40, sizeof(orig40));
+        std::memcpy(&orig44, h + 0x44, sizeof(orig44));
+        fix40 = orig40;
+    }
+    if (h && f0 == 0x800000000090ull && trace_hit_armed()) {
+        void* victim = *reinterpret_cast<void**>(h + 0x20);
+        if (trace_hit_victim_matches(victim)) {
+            const uint32_t ahandle = *reinterpret_cast<const uint32_t*>(h + 0x64);
+            attacker = trace_attacker_lookup(ahandle);
+            if (attacker)
+                trace_hit_set_attacker(attacker);
+            // Stock hits carry the world hit position in hit+0x00..0x0f (built by 0x1091AD0
+            // from the attacker/target positions); the script-vs-script path leaves it zero.
+            float px = 0.0f, py = 0.0f, pz = 0.0f;
+            trace_hit_pos(px, py, pz);
+            const float pos[4] = {px, py, pz, 0.0f};
+            std::memcpy(h + 0x00, pos, sizeof(pos));
+            // 0x1F9EDCC leaves hit+0x44 = FLT_MAX and a bogus 0xffffffff00000000 at +0x50;
+            // stock hits use a finite ratio here (hit+0x40 also must stay finite).
+            fix40 = (std::isfinite(orig40) && std::fabs(orig40) <= 1.0e6f) ? orig40 : 1.0f;
+            std::memcpy(h + 0x40, &fix40, sizeof(fix40));
+            const float fix44 = 1.0f;
+            std::memcpy(h + 0x44, &fix44, sizeof(fix44));
+            // clears the skip-stock-response bit 0x10, removes the script marker bits
+            *reinterpret_cast<uint64_t*>(h + 0x10) = 0x12000000000aull;
+            patched = true;
+        }
+    }
+    if (g_dbg_dav_n.fetch_add(1, std::memory_order_relaxed) < 200) {
+        const AttackerFields af = seh_attacker_fields(attacker);
+        plog(VISE_LOG_INFO,
+             "vi-katana dbg: dav caller=0x%llx hit=0x%llx f10=0x%llx%s orig40=%.3f orig44=%.3f h00=(%.2f,%.2f,%.2f,%.2f) h18=0x%llx p20=0x%llx p28=0x%llx p30=0x%llx p38=0x%llx h40=%.3f h44=%.3f h48=%08x h4c=%08x h50=0x%llx h58=%02x w60=%08x w64=%08x p68=%08x p78=%u p7c=%u att=0x%llx att_ok=%d att_idx=%d att_60=%.3f att_68=%.3f att_164=%.3f att_13c=%.3f att_130=%08x att_134=%08x att_160=%08x att_1e0=0x%llx att_1f8=%.3f att_230=%08x",
+             reinterpret_cast<unsigned long long>(_ReturnAddress()), reinterpret_cast<unsigned long long>(hit),
+             static_cast<unsigned long long>(f0), patched ? "(patched)" : "", orig40, orig44,
+             h ? reinterpret_cast<const float*>(h)[0] : 0.0f, h ? reinterpret_cast<const float*>(h)[1] : 0.0f,
+             h ? reinterpret_cast<const float*>(h)[2] : 0.0f, h ? reinterpret_cast<const float*>(h)[3] : 0.0f,
+             h ? static_cast<unsigned long long>(*reinterpret_cast<const uint64_t*>(h + 0x18)) : 0ull,
+             h ? static_cast<unsigned long long>(*reinterpret_cast<const uint64_t*>(h + 0x20)) : 0ull,
+             h ? static_cast<unsigned long long>(*reinterpret_cast<const uint64_t*>(h + 0x28)) : 0ull,
+             h ? static_cast<unsigned long long>(*reinterpret_cast<const uint64_t*>(h + 0x30)) : 0ull,
+             h ? static_cast<unsigned long long>(*reinterpret_cast<const uint64_t*>(h + 0x38)) : 0ull,
+             h ? *reinterpret_cast<const float*>(h + 0x40) : 0.0f, h ? *reinterpret_cast<const float*>(h + 0x44) : 0.0f,
+             h ? *reinterpret_cast<const uint32_t*>(h + 0x48) : 0, h ? *reinterpret_cast<const uint32_t*>(h + 0x4c) : 0,
+             h ? static_cast<unsigned long long>(*reinterpret_cast<const uint64_t*>(h + 0x50)) : 0ull,
+             h ? h[0x58] : 0, h ? *reinterpret_cast<const uint32_t*>(h + 0x60) : 0,
+             h ? *reinterpret_cast<const uint32_t*>(h + 0x64) : 0, h ? *reinterpret_cast<const uint32_t*>(h + 0x68) : 0,
+             h ? *reinterpret_cast<const uint32_t*>(h + 0x78) : 0, h ? *reinterpret_cast<const uint32_t*>(h + 0x7c) : 0,
+             reinterpret_cast<unsigned long long>(attacker), af.ok ? 1 : 0, af.idx, af.f0, af.f8, af.f1a4, af.f13c,
+             af.w130, af.w134, af.w160, static_cast<unsigned long long>(af.w1e0), af.f1f8, af.w230);
+    }
+    const int8_t r = g_dbg_dav_original ? g_dbg_dav_original(hit, dmg) : 0;
+    if (patched && g_dbg_dav_n.load(std::memory_order_relaxed) <= 200)
+        plog(VISE_LOG_INFO, "vi-katana dbg: dav patched hit=0x%llx -> %d", reinterpret_cast<unsigned long long>(hit),
+             static_cast<int>(r));
+    return r;
+}
+
+// 0x01DBBB10 applies the per-hit stagger/reaction delta to the victim's reaction objects, but
+// returns immediately unless dmg+0x30 or dmg+0x34 is non-zero. Stock melee fills those from
+// the attacker sub-pointer; if the attacker fields are zero, synthesize a stagger for the
+// armed trace victim scaled by blade speed / power so the engine reaction state hits like a
+// real melee strike (dmg+0x30 = balance delta driven through 0x1971180 -> -delta,
+// dmg+0x34/+0x38 = 0x5BB4100 intensity and duration in seconds). All three forced values
+// are multiplied by 100 (live tuning request) and clamped to 600 / 450 / 120.
+void dbg_on_stagger(void* hit, void* victim, void* dmg)
+{
+    uint8_t* d = static_cast<uint8_t*>(dmg);
+    const bool armed = d && trace_hit_armed() && trace_hit_victim_matches(victim);
+    const float f30 = d ? *reinterpret_cast<const float*>(d + 0x30) : 0.0f;
+    const float f34 = d ? *reinterpret_cast<const float*>(d + 0x34) : 0.0f;
+    const float f38 = d ? *reinterpret_cast<const float*>(d + 0x38) : 0.0f;
+    const uint8_t dd = d ? d[0xd] : 0;
+    const float speed = trace_hit_speed();
+    const bool power = trace_hit_power();
+    float set30 = 0.0f, set34 = 0.0f, set38 = 0.0f;
+    bool forced = false;
+    if (armed) {
+        if ((f30 == 0.0f || !std::isfinite(f30)) && (f34 == 0.0f || !std::isfinite(f34))) {
+            const float s = std::fmin(60.0f, std::fmax(0.0f, std::isfinite(speed) ? speed : 0.0f));
+            set30 = 1.2f + 0.05f * s;
+            set34 = 1.0f + 0.03f * s;
+            set38 = 0.35f + 0.008f * s;
+            if (power) {
+                set30 *= 1.35f;
+                set34 *= 1.30f;
+                set38 += 0.20f;
+            }
+            set30 = std::fmin(600.0f, 100.0f * std::fmin(6.0f, set30));
+            set34 = std::fmin(450.0f, 100.0f * std::fmin(4.5f, set34));
+            set38 = std::fmin(120.0f, 100.0f * std::fmin(1.20f, set38));
+            *reinterpret_cast<float*>(d + 0x30) = set30;
+            *reinterpret_cast<float*>(d + 0x34) = set34;
+            *reinterpret_cast<float*>(d + 0x38) = set38;
+            forced = true;
+            g_dbg_stagger_forced_n.fetch_add(1, std::memory_order_relaxed);
+        }
+        trace_hit_consume(); // one stagger apply per trace hit
+    }
+    if (g_dbg_stagger_n.fetch_add(1, std::memory_order_relaxed) < 300) {
+        const uint64_t flags = hit ? *reinterpret_cast<const uint64_t*>(static_cast<const uint8_t*>(hit) + 0x10) : 0;
+        plog(VISE_LOG_INFO,
+             "vi-katana dbg: stagger armed=%d victim=0x%llx flags=0x%llx f30=%.3f f34=%.3f f38=%.3f dd=%02x forced=%d "
+             "spd=%.1f pow=%d set=(%.2f,%.2f,%.2f)",
+             armed ? 1 : 0, reinterpret_cast<unsigned long long>(victim), static_cast<unsigned long long>(flags), f30, f34,
+             f38, dd, forced ? 1 : 0, speed, power ? 1 : 0, set30, set34, set38);
+    }
+    if (g_dbg_stagger_original)
+        g_dbg_stagger_original(hit, victim, dmg);
+}
+
+int8_t dbg_on_weapon_resp(void* a, void* ped, void* c)
+{
+    const uint8_t* h = static_cast<const uint8_t*>(a);
+    const uint64_t f10 = h ? *reinterpret_cast<const uint64_t*>(h + 0x10) : 0;
+    int8_t r = 0;
+    if (g_dbg_weapon_resp_original)
+        r = g_dbg_weapon_resp_original(a, ped, c);
+    if (g_dbg_wresp_n.fetch_add(1, std::memory_order_relaxed) < 200)
+        plog(VISE_LOG_INFO, "vi-katana dbg: wresp ped=%d f10=0x%llx -> %d", dbg_ped_index(ped),
+             static_cast<unsigned long long>(f10), static_cast<int>(r));
+    return r;
 }
 
 enum PassKind : int { kPassPose = 0, kPassCloth = 1, kPassExpr = 2, kPassFastPose = 3 };
@@ -382,10 +728,25 @@ struct Plugin {
     std::atomic<float> dismember_chance{0.0f};
     std::atomic<uint64_t> dismember_until_ms{0};
     bool dismember_miss_warned = false;
+    // Trace-hit weapon-response arm (set synchronously before the controller's
+    // APPLY_DAMAGE_TO_PED, consumed/expired within ~250 ms).
+    std::atomic<uint32_t> trace_arm{0};
+    std::atomic<uint64_t> trace_arm_until_ms{0};
+    std::atomic<uintptr_t> trace_arm_victim{0};   // victim CPed*
+    std::atomic<uintptr_t> trace_arm_attacker{0}; // instigator CPed* resolved by the response gate
+    std::atomic<uint32_t> trace_arm_gore{0};
+    std::atomic<float> trace_arm_speed{0.0f};
+    std::atomic<uint32_t> trace_arm_power{0};
+    std::atomic<float> trace_arm_px{0.0f}, trace_arm_py{0.0f}, trace_arm_pz{0.0f};
     HandleToEntityFn* handle_to_entity = nullptr;
     PedSkeletonFn* ped_skeleton = nullptr;
     BoneIndexFn* bone_index = nullptr;
     ParentOfFn* parent_of = nullptr;
+    AttackerLookupFn* attacker_lookup = nullptr;
+    PedToHandleFn* ped_to_handle = nullptr;
+    // FullLimbs gore byte patch state (0 = not applied, 1 = applied, -1 = refused/failed)
+    int full_limbs_state = 0;
+    vikatana::slowmo::detail::PatchRecord full_limbs_patch{};
     Slot slots[kSlots];
     TraceSlot trace[kSlots];
     std::atomic<int> slot_hi{0};
@@ -408,6 +769,44 @@ struct Plugin {
     vikatana::slowmo::FocusEngine slowmo;
 };
 Plugin g;
+
+bool trace_hit_armed()
+{
+    return g.trace_arm.load(std::memory_order_acquire) != 0 &&
+           GetTickCount64() <= g.trace_arm_until_ms.load(std::memory_order_relaxed);
+}
+bool trace_hit_victim_matches(void* victim)
+{
+    const uintptr_t want = g.trace_arm_victim.load(std::memory_order_relaxed);
+    return want == 0 || reinterpret_cast<uintptr_t>(victim) == want;
+}
+void trace_hit_set_attacker(void* attacker)
+{
+    if (attacker && g.trace_arm_attacker.load(std::memory_order_relaxed) == 0)
+        g.trace_arm_attacker.store(reinterpret_cast<uintptr_t>(attacker), std::memory_order_relaxed);
+}
+void trace_hit_consume()
+{
+    g.trace_arm.store(0, std::memory_order_release);
+}
+void* trace_attacker_lookup(uint32_t handle)
+{
+    return seh_attacker_lookup(g.attacker_lookup, handle);
+}
+float trace_hit_speed()
+{
+    return g.trace_arm_speed.load(std::memory_order_relaxed);
+}
+bool trace_hit_power()
+{
+    return g.trace_arm_power.load(std::memory_order_relaxed) != 0;
+}
+void trace_hit_pos(float& x, float& y, float& z)
+{
+    x = g.trace_arm_px.load(std::memory_order_relaxed);
+    y = g.trace_arm_py.load(std::memory_order_relaxed);
+    z = g.trace_arm_pz.load(std::memory_order_relaxed);
+}
 
 // ---- pose engine (adapted from VI Emotes, MIT) ---------------------------------------------------
 
@@ -2034,11 +2433,159 @@ void clear_trace(Slot* sl)
     g.trace[sl - g.slots] = TraceSlot{};
 }
 
+// Apply/restore the GoreVI-style FullLimbs engine mask patch on demand (gore pref on/off).
+void set_full_limbs(bool on)
+{
+    namespace sd = vikatana::slowmo::detail;
+    if (on) {
+        if (g.full_limbs_state != 0 || g.base == 0)
+            return;
+        uint8_t ctx[sizeof(kFullLimbsContext)]{};
+        uint8_t site[sizeof(kFullLimbsExpected)]{};
+        if (!sd::safe_copy(ctx, reinterpret_cast<const void*>(g.base + kFullLimbsContextRva), sizeof(ctx)) ||
+            std::memcmp(ctx, kFullLimbsContext, sizeof(ctx)) != 0 ||
+            !sd::safe_copy(site, reinterpret_cast<const void*>(g.base + kFullLimbsRva), sizeof(site)) ||
+            std::memcmp(site, kFullLimbsExpected, sizeof(site)) != 0) {
+            g.full_limbs_state = -1;
+            plog(VISE_LOG_WARN, "vi-katana: gore FullLimbs patch refused (unexpected engine bytes at 0x%llx)",
+                 static_cast<unsigned long long>(kFullLimbsRva));
+            return;
+        }
+        if (!sd::patch_site(g.full_limbs_patch, g.base + kFullLimbsRva, sizeof(kFullLimbsCode), kFullLimbsCode)) {
+            g.full_limbs_state = -1;
+            plog(VISE_LOG_WARN, "vi-katana: gore FullLimbs patch failed");
+            return;
+        }
+        g.full_limbs_state = 1;
+        plog(VISE_LOG_INFO, "vi-katana: gore FullLimbs engine limb-mask patch installed");
+    } else if (g.full_limbs_state == 1) {
+        sd::restore_site(g.full_limbs_patch);
+        g.full_limbs_state = 0;
+        plog(VISE_LOG_INFO, "vi-katana: gore FullLimbs engine limb-mask patch restored");
+    }
+}
+
+struct PedPoolView {
+    const uint8_t* storage = nullptr;
+    uint32_t stride = 0;
+    uint32_t capacity = 0;
+    const uint32_t* slots = nullptr;
+    uint32_t mask = 0;
+};
+bool seh_ped_pool(uintptr_t field_addr, PedPoolView& out)
+{
+    __try {
+        const uint8_t* pool = *reinterpret_cast<const uint8_t* const*>(field_addr);
+        if (!pool)
+            return false;
+        out.storage = *reinterpret_cast<const uint8_t* const*>(pool + 0x00);
+        out.stride = *reinterpret_cast<const uint32_t*>(pool + 0x08);
+        out.capacity = *reinterpret_cast<const uint32_t*>(pool + 0x0c);
+        out.slots = *reinterpret_cast<const uint32_t* const*>(pool + 0x28);
+        out.mask = *reinterpret_cast<const uint32_t*>(pool + 0x30);
+        return out.storage != nullptr && out.slots != nullptr && out.capacity > 0 && out.capacity <= 4096u &&
+               out.stride >= 16u && out.stride <= 0x4000u && out.mask != 0u;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+}
+bool seh_ped_to_handle(PedToHandleFn* fn, void* ped, uint8_t out[16])
+{
+    __try {
+        if (!fn || !ped)
+            return false;
+        fn(ped, out, 2);
+        return true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+}
+
+constexpr float kTracePedScanRadius = 5.0f;
+constexpr size_t kTraceMaxNearbyPeds = 10;
+
+void refresh_nearby_peds(TraceSlot& ts, const vise::NativeHandle& self, uint64_t now_ms)
+{
+    ts.peds.clear();
+    ts.peds_refresh_ms = now_ms;
+    if (!g.host.has_natives() || !g.ped_to_handle || g.base == 0)
+        return;
+    float sx = 0.0f, sy = 0.0f, sz = 0.0f;
+    {
+        vise::NativeCall c;
+        c.push_handle(self);
+        c.push_bool(true);
+        if (g.host.invoke_native(kNatGetEntityCoords, c) != VISE_OK)
+            return;
+        const vise::Vec3 p = c.return_vec3();
+        if (!std::isfinite(p.x) || !std::isfinite(p.y) || !std::isfinite(p.z))
+            return;
+        sx = p.x;
+        sy = p.y;
+        sz = p.z;
+    }
+    PedPoolView pool{};
+    if (!seh_ped_pool(g.base + kRawPedPoolRva, pool))
+        return;
+    for (uint32_t i = 0; i < pool.capacity && ts.peds.size() < kTraceMaxNearbyPeds; ++i) {
+        uint32_t slot = 0;
+        if (!vikatana::slowmo::detail::safe_copy(&slot, pool.slots + i, sizeof(slot)))
+            break;
+        if ((slot & pool.mask) != pool.mask)
+            continue;
+        void* cped = const_cast<uint8_t*>(pool.storage + static_cast<size_t>(i) * pool.stride);
+        uint8_t hb[16]{};
+        if (!seh_ped_to_handle(g.ped_to_handle, cped, hb))
+            continue;
+        if (std::memcmp(hb, &self, 16) == 0)
+            continue;
+        vise::NativeHandle h{};
+        std::memcpy(&h, hb, 16);
+        vise::NativeCall cc;
+        cc.push_handle(h);
+        cc.push_bool(true);
+        if (g.host.invoke_native(kNatGetEntityCoords, cc) != VISE_OK)
+            continue;
+        const vise::Vec3 pos = cc.return_vec3();
+        if (!std::isfinite(pos.x) || !std::isfinite(pos.y) || !std::isfinite(pos.z))
+            continue;
+        const float dx = pos.x - sx, dy = pos.y - sy, dz = pos.z - sz;
+        if (dx * dx + dy * dy + dz * dz > kTracePedScanRadius * kTracePedScanRadius)
+            continue;
+        {
+            vise::NativeCall dc;
+            dc.push_handle(h);
+            if (g.host.invoke_native(kNatIsEntityDead, dc) == VISE_OK && dc.return_bool(0))
+                continue;
+        }
+        TraceSlot::NearbyPed p{};
+        std::memcpy(p.handle, hb, 16);
+        p.cped = reinterpret_cast<uintptr_t>(cped);
+        p.x = pos.x;
+        p.y = pos.y;
+        p.z = pos.z;
+        ts.peds.push_back(p);
+    }
+}
+
+void log_trace_stats(const TraceSlot& ts)
+{
+    if (!ts.in_window || ts.ticks <= 0)
+        return;
+    plog(VISE_LOG_INFO,
+         "vi-katana: trace stats clip=%s swing=%s ticks=%d probes=%d events=%d hits=%d ped_engine=%d ped_capsule=%d "
+         "status_bad=%d max_deg=%d capped=%d wrap=%d world=%d world_capped=%d stale=%d peds=%zu",
+         ts.clip.c_str(), ts.swing.c_str(), ts.ticks, ts.probes, ts.events, ts.hits, ts.ped_engine, ts.ped_capsule,
+         ts.status_bad, ts.max_deg, ts.capped_ticks, ts.wrap_ambiguous, ts.world_events, ts.world_capped, ts.stale_ticks,
+         ts.peds.size());
+}
+
 void arm_trace(Slot* sl, std::string_view json)
 {
     if (!sl)
         return;
     TraceSlot& ts = g.trace[sl - g.slots];
+    log_trace_stats(ts);
     ts = TraceSlot{};
     const std::string tr = json_str(json, "trace");
     uint8_t propb[16];
@@ -2057,14 +2604,20 @@ void arm_trace(Slot* sl, std::string_view json)
     ts.samples.resize(local.size());
     for (size_t i = 0; i < local.size(); ++i)
         ts.samples[i] = vise::Vec3{local[i].x, local[i].y, local[i].z};
+    std::vector<vktrace::V3f> dense;
+    vktrace::densify_edge(local, 0.05f, dense, &ts.dense_src);
+    ts.dense.resize(dense.size());
+    for (size_t i = 0; i < dense.size(); ++i)
+        ts.dense[i] = vise::Vec3{dense[i].x, dense[i].y, dense[i].z};
     std::memcpy(ts.prop, propb, 16);
     ts.has_prop = true;
     ts.clip = json_str(json, "clip");
     ts.swing = json_str(json, "swing");
     ts.gore = json_str(json, "gore") != "0";
     ts.power = json_str(json, "power") == "1";
-    plog(VISE_LOG_INFO, "vi-katana: trace armed %s swing=%s (%zu sample(s), %zu interval(s), gore=%d power=%d)",
-         ts.clip.c_str(), ts.swing.c_str(), ts.samples.size(), ts.win.size(), ts.gore ? 1 : 0, ts.power ? 1 : 0);
+    plog(VISE_LOG_INFO, "vi-katana: trace armed %s swing=%s (%zu sample(s), %zu dense, %zu interval(s), gore=%d power=%d)",
+         ts.clip.c_str(), ts.swing.c_str(), ts.samples.size(), ts.dense.size(), ts.win.size(), ts.gore ? 1 : 0,
+         ts.power ? 1 : 0);
 }
 
 bool native_push_ptr(vise::NativeCall& c, const void* p)
@@ -2112,26 +2665,54 @@ void push_stagger(const vise::NativeHandle& ent, const vktrace::V3f& from3, cons
     g.host.invoke_native(kNatSetEntityVelocity, c);
 }
 
-void arm_dismember(const TraceSlot& ts, float speed)
+void arm_trace_hit(const TraceSlot& ts, const vise::NativeHandle& ent, const TraceVec3& pos, float speed)
 {
-    if (!ts.gore)
-        return;
-    g.dismember_chance.store(vktrace::dismember_chance(speed, ts.power), std::memory_order_relaxed);
-    g.dismember_until_ms.store(GetTickCount64() + 500, std::memory_order_relaxed);
-    g.dismember_rolls.store(0, std::memory_order_relaxed);
-    g.dismember_armed.store(1, std::memory_order_release);
+    void* victim = nullptr;
+    if (ent.valid()) {
+        uint8_t hb[16];
+        std::memcpy(hb, &ent, 16);
+        victim = seh_handle_to_entity(g.handle_to_entity, hb);
+    }
+    const uint64_t now = GetTickCount64();
+    g.trace_arm_victim.store(reinterpret_cast<uintptr_t>(victim), std::memory_order_relaxed);
+    g.trace_arm_attacker.store(0, std::memory_order_relaxed);
+    g.trace_arm_until_ms.store(now + 250, std::memory_order_relaxed);
+    g.trace_arm_gore.store(ts.gore ? 1u : 0u, std::memory_order_relaxed);
+    g.trace_arm_speed.store(std::isfinite(speed) ? speed : 0.0f, std::memory_order_relaxed);
+    g.trace_arm_power.store(ts.power ? 1u : 0u, std::memory_order_relaxed);
+    g.trace_arm_px.store(std::isfinite(pos.x) ? pos.x : 0.0f, std::memory_order_relaxed);
+    g.trace_arm_py.store(std::isfinite(pos.y) ? pos.y : 0.0f, std::memory_order_relaxed);
+    g.trace_arm_pz.store(std::isfinite(pos.z) ? pos.z : 0.0f, std::memory_order_relaxed);
+    g.trace_arm.store(1, std::memory_order_release);
+    if (ts.gore) {
+        g.dismember_chance.store(vktrace::dismember_chance(speed, ts.power), std::memory_order_relaxed);
+        g.dismember_until_ms.store(now + 500, std::memory_order_relaxed);
+        g.dismember_rolls.store(0, std::memory_order_relaxed);
+        g.dismember_armed.store(1, std::memory_order_release);
+    } else {
+        g.dismember_armed.store(0, std::memory_order_release);
+    }
 }
 
 float on_dismember_chance(const void* context, const void* weapon_key, float incoming)
 {
     if (g.dismember_armed.load(std::memory_order_acquire) != 0 &&
-        GetTickCount64() <= g.dismember_until_ms.load(std::memory_order_relaxed)) {
+        GetTickCount64() <= g.dismember_until_ms.load(std::memory_order_relaxed) &&
+        g.trace_arm_gore.load(std::memory_order_relaxed) != 0) {
         const uint32_t key = weapon_key ? *reinterpret_cast<const uint32_t*>(weapon_key) : 0u;
         if (key != 0u) {
-            const float chance = g.dismember_chance.load(std::memory_order_relaxed);
-            g.dismember_rolls.fetch_add(1, std::memory_order_relaxed);
-            plog(VISE_LOG_INFO, "vi-katana: dismember roll chance=%.2f incoming=%.0f", chance, incoming);
-            return chance;
+            const uintptr_t att = g.trace_arm_attacker.load(std::memory_order_relaxed);
+            const uintptr_t vic = g.trace_arm_victim.load(std::memory_order_relaxed);
+            const uintptr_t ctx = reinterpret_cast<uintptr_t>(context);
+            if (att == 0 || vic == 0 || ctx == att || ctx == vic) {
+                const float chance = g.dismember_chance.load(std::memory_order_relaxed);
+                g.dismember_rolls.fetch_add(1, std::memory_order_relaxed);
+                g.dismember_armed.store(0, std::memory_order_release); // one roll per armed hit
+                plog(VISE_LOG_INFO, "vi-katana: dismember roll chance=%.2f incoming=%.0f ctx=0x%llx att=0x%llx vic=0x%llx",
+                     chance, incoming, static_cast<unsigned long long>(ctx), static_cast<unsigned long long>(att),
+                     static_cast<unsigned long long>(vic));
+                return chance;
+            }
         }
     }
     return g.dismember_original ? g.dismember_original(context, weapon_key, incoming) : 0.0f;
@@ -2187,9 +2768,11 @@ void tick_trace(Slot& sl, int index)
     TraceSlot& ts = g.trace[index];
     Active* a = sl.cur.load(std::memory_order_acquire);
     const auto reset_run = [&ts]() {
+        log_trace_stats(ts);
         ts.in_window = false;
         ts.prev_valid = false;
         ts.last_wall = 0.0;
+        ts.peds.clear();
     };
     if (ts.win.empty() || !ts.has_prop || !a || !a->clip) {
         reset_run();
@@ -2219,12 +2802,28 @@ void tick_trace(Slot& sl, int index)
         ts.prev_valid = false;
         ts.hit_keys.clear();
         ts.events = 0;
+        ts.world_events = 0;
+        ts.world_capped = 0;
         ts.probes = 0;
         ts.hits = 0;
         ts.windows++;
+        ts.ticks = 0;
+        ts.status_bad = 0;
+        ts.max_deg = 0;
+        ts.capped_ticks = 0;
+        ts.wrap_ambiguous = 0;
+        ts.ped_engine = 0;
+        ts.ped_capsule = 0;
+        ts.dropped = 0;
+        ts.stale_ticks = 0;
+        ts.peds_refresh_ms = 0;
+        // Toggle the engine full-limb-mask patch with the controller's gore pref.
+        set_full_limbs(ts.gore);
     }
-    vise::NativeHandle prop{}; std::memcpy(&prop, ts.prop, 16);
-    vise::NativeHandle self{}; std::memcpy(&self, a->handle, 16);
+    vise::NativeHandle prop{};
+    std::memcpy(&prop, ts.prop, 16);
+    vise::NativeHandle self{};
+    std::memcpy(&self, a->handle, 16);
     {
         // the prop can be deleted (weapon swap, cleanup) while a clip is still blending out:
         // never query the transform of a dead entity handle
@@ -2235,23 +2834,8 @@ void tick_trace(Slot& sl, int index)
             return;
         }
     }
-    std::vector<vise::Vec3> cur(sample_count);
-    for (size_t i = 0; i < sample_count; ++i) {
-        vise::NativeCall c;
-        c.push_handle(prop);
-        c.push_vec3(ts.samples[i]);
-        if (g.host.invoke_native(kNatGetOffsetFromEntityInWorld, c) != VISE_OK) {
-            ts.prev_valid = false;
-            return;
-        }
-        cur[i] = c.return_vec3();
-        if (!std::isfinite(cur[i].x) || !std::isfinite(cur[i].y) || !std::isfinite(cur[i].z)) {
-            ts.prev_valid = false;
-            return;
-        }
-    }
     // Three non-collinear prop anchors (origin, +X, +Y; metres in prop space) give the rigid
-    // frame of the prop this tick so consecutive ticks can be swept along the true rotation arc.
+    // frame of the prop this tick; every blade sample world point is derived from that frame.
     static constexpr float kAnchors[3][3] = {{0.0f, 0.0f, 0.0f}, {0.25f, 0.0f, 0.0f}, {0.0f, 0.25f, 0.0f}};
     vise::Vec3 cur_anchor[3];
     for (int k = 0; k < 3; ++k) {
@@ -2268,6 +2852,22 @@ void tick_trace(Slot& sl, int index)
             return;
         }
     }
+    const auto v3 = [](const vise::Vec3& v) { return vktrace::V3f{v.x, v.y, v.z}; };
+    const auto w3 = [](const vktrace::V3f& v) { return vise::Vec3{v.x, v.y, v.z}; };
+    const vktrace::RigidFrame fc =
+        vktrace::frame_from_anchors(v3(cur_anchor[0]), v3(cur_anchor[1]), v3(cur_anchor[2]));
+    if (!fc.valid) {
+        ts.prev_valid = false;
+        return;
+    }
+    const auto local_to_world = [](const vktrace::RigidFrame& f, const vktrace::V3f& p) {
+        return vadd(f.o, vadd(vmul(f.ex, p.x), vadd(vmul(f.ey, p.y), vmul(f.ez, p.z))));
+    };
+    std::vector<vise::Vec3> cur(sample_count);
+    for (size_t i = 0; i < sample_count; ++i) {
+        const vise::Vec3 s = ts.samples[i];
+        cur[i] = w3(local_to_world(fc, vktrace::V3f{s.x, s.y, s.z}));
+    }
     const double now = now_s();
     if (!ts.prev_valid) {
         // first tick inside a window only seeds the previous blade pose (never sweep from stale data)
@@ -2276,31 +2876,138 @@ void tick_trace(Slot& sl, int index)
             ts.prev_anchor[k] = cur_anchor[k];
         ts.prev_valid = true;
         ts.last_wall = now;
+        ts.last_clip_t = clip_t;
         trace_debug_emit(ts, a, u, cur, ts.prev, false);
         return;
     }
     const double dt_wall = ts.last_wall > 0.0 ? now - ts.last_wall : 0.016;
     ts.last_wall = now;
     trace_debug_emit(ts, a, u, cur, ts.prev, true);
-    const auto v3 = [](const vise::Vec3& v) { return vktrace::V3f{v.x, v.y, v.z}; };
     const vktrace::RigidFrame fp =
         vktrace::frame_from_anchors(v3(ts.prev_anchor[0]), v3(ts.prev_anchor[1]), v3(ts.prev_anchor[2]));
-    const vktrace::RigidFrame fc = vktrace::frame_from_anchors(v3(cur_anchor[0]), v3(cur_anchor[1]), v3(cur_anchor[2]));
+    if (!fp.valid) {
+        ts.prev = cur;
+        for (int k = 0; k < 3; ++k)
+            ts.prev_anchor[k] = cur_anchor[k];
+        ts.last_clip_t = clip_t;
+        return;
+    }
     const vktrace::ArcSweep arc = vktrace::arc_between(fp, fc);
     const int steps = arc.steps; // 1 for small rotations, up to kArcMaxSteps on fast ticks
+    ts.ticks++;
+    {
+        const int deg = static_cast<int>(arc.angle * 57.29578f + 0.5f);
+        if (deg > ts.max_deg)
+            ts.max_deg = deg;
+        if (arc.angle > vktrace::kArcStepRad * static_cast<float>(vktrace::kArcMaxSteps))
+            ts.capped_ticks++;
+        if (arc.angle > vktrace::kArcWrapAmbiguousRad)
+            ts.wrap_ambiguous++;
+        const float origin_move = vktrace::vlen(vktrace::vsub(fc.o, fp.o));
+        if (std::fabs(clip_t - ts.last_clip_t) > 0.005f && origin_move < 0.001f)
+            ts.stale_ticks++;
+        ts.last_clip_t = clip_t;
+    }
 
     std::vector<vise::Vec3> p0s = ts.prev;
     ts.prev = cur;
     for (int k = 0; k < 3; ++k)
         ts.prev_anchor[k] = cur_anchor[k];
 
-    const auto sweep_segment = [&](const vktrace::V3f& from3, const vktrace::V3f& to3, int sample, float speed) -> bool {
+    const uint64_t now_ms = GetTickCount64();
+    if (ts.peds.empty() || now_ms - ts.peds_refresh_ms >= 250)
+        refresh_nearby_peds(ts, self, now_ms);
+    for (auto& ped : ts.peds) {
+        vise::NativeHandle ph{};
+        std::memcpy(&ph, ped.handle, 16);
+        vise::NativeCall cc;
+        cc.push_handle(ph);
+        cc.push_bool(true);
+        if (g.host.invoke_native(kNatGetEntityCoords, cc) == VISE_OK) {
+            const vise::Vec3 pos = cc.return_vec3();
+            if (std::isfinite(pos.x) && std::isfinite(pos.y) && std::isfinite(pos.z)) {
+                ped.x = pos.x;
+                ped.y = pos.y;
+                ped.z = pos.z;
+            }
+        }
+    }
+
+    const auto key_seen = [&ts](const std::string& key) {
+        for (const auto& k : ts.hit_keys)
+            if (k == key)
+                return true;
+        return false;
+    };
+    const auto emit_hit = [&](const char* kind, const vise::NativeHandle& ent, const TraceVec3& coords,
+                              const TraceVec3& normal, int sample, float speed, const vktrace::V3f& from3,
+                              const vktrace::V3f& to3, bool from_engine) {
+        const bool is_ped = kind[0] == 'p' && kind[1] == 'e' && kind[2] == 'd';
+        std::string key;
+        if (is_ped) {
+            uint8_t hb[16];
+            std::memcpy(hb, &ent, 16);
+            void* cped = seh_handle_to_entity(g.handle_to_entity, hb);
+            if (!cped) {
+                for (const auto& p : ts.peds)
+                    if (std::memcmp(p.handle, hb, 16) == 0) {
+                        cped = reinterpret_cast<void*>(p.cped);
+                        break;
+                    }
+            }
+            if (cped) {
+                char kb[40];
+                std::snprintf(kb, sizeof(kb), "p%llx", static_cast<unsigned long long>(reinterpret_cast<uintptr_t>(cped)));
+                key = kb;
+            } else {
+                key.assign(reinterpret_cast<const char*>(&ent), 16);
+            }
+        } else if (ent.valid()) {
+            key.assign(reinterpret_cast<const char*>(&ent), 16);
+        } else {
+            char kb[64];
+            std::snprintf(kb, sizeof(kb), "w%.1f,%.1f,%.1f", coords.x * 2.0f, coords.y * 2.0f, coords.z * 2.0f);
+            key = kb;
+        }
+        if (key_seen(key))
+            return;
+        if (is_ped) {
+            vise::NativeCall dc;
+            dc.push_handle(ent);
+            if (g.host.invoke_native(kNatIsEntityDead, dc) == VISE_OK && dc.return_bool(0)) {
+                ts.hit_keys.push_back(key); // ignore corpses for the rest of this window
+                return;
+            }
+        } else if (ts.world_events >= vktrace::kMaxWorldEventsPerWindow) {
+            ts.world_capped++; // never suppress ped contacts or abort the sweep for world cells
+            return;
+        }
+        ts.hit_keys.push_back(key);
+        ts.hits++;
+        ts.events++;
+        if (!is_ped) {
+            ts.world_events++;
+        } else {
+            // arm the engine weapon-hit response + stagger before the synchronous trace_hit event:
+            // the controller's APPLY_DAMAGE_TO_PED runs inside trace_emit and the engine response
+            // (flags rewrite, p28/p30 fill, stagger apply, dismember roll) happens right there.
+            push_stagger(ent, from3, to3, speed, ts.power);
+            arm_trace_hit(ts, ent, coords, speed);
+            if (from_engine)
+                ts.ped_engine++;
+            else
+                ts.ped_capsule++;
+        }
+        trace_emit(ts, a, sample, kind, ent, coords, normal, speed, u);
+    };
+
+    // Engine synchronous line-probe sweep over the configured blade samples (world collisions,
+    // vehicles, objects and peds). Sub-chords follow the rigid rotation arc.
+    const auto sweep_segment = [&](const vktrace::V3f& from3, const vktrace::V3f& to3, int sample, float speed) {
         const float dx = to3.x - from3.x, dy = to3.y - from3.y, dz = to3.z - from3.z;
         const float len = std::sqrt(dx * dx + dy * dy + dz * dz);
         if (!(len > 0.0001f))
-            return true;
-        if (ts.events >= kTraceMaxEventsPerWindow)
-            return false;
+            return;
         vise::NativeCall sc;
         sc.push_vec3(vise::Vec3{from3.x, from3.y, from3.z});
         sc.push_vec3(vise::Vec3{to3.x, to3.y, to3.z});
@@ -2313,11 +3020,13 @@ void tick_trace(Slot& sl, int index)
                 g.trace_warned = true;
                 plog(VISE_LOG_WARN, "vi-katana: blade trace: shape test start failed");
             }
-            return true;
+            return;
         }
         const int32_t shape = sc.return_i32(0);
-        if (shape == 0)
-            return true;
+        if (shape == 0) {
+            ts.status_bad++;
+            return;
+        }
         int32_t hit = 0;
         TraceVec3 coords{}, normal{};
         vise::NativeHandle ent{};
@@ -2329,27 +3038,15 @@ void tick_trace(Slot& sl, int index)
         native_push_ptr(rc, &ent);
         rc.push_bool(false);
         if (g.host.invoke_native(kNatGetShapeTestResult, rc) != VISE_OK)
-            return true;
-        if (rc.return_u32(0) != 2u || hit == 0)
-            return true;
-        if (ent.valid() && (ent == self || ent == prop))
-            return true;
-        std::string key;
-        if (ent.valid()) {
-            key.assign(reinterpret_cast<const char*>(&ent), 16);
-        } else {
-            char kb[64];
-            std::snprintf(kb, sizeof(kb), "w%.1f,%.1f,%.1f", coords.x * 2.0f, coords.y * 2.0f, coords.z * 2.0f);
-            key = kb;
+            return;
+        if (rc.return_u32(0) != 2u) {
+            ts.status_bad++;
+            return;
         }
-        bool seen = false;
-        for (const auto& k : ts.hit_keys)
-            if (k == key) {
-                seen = true;
-                break;
-            }
-        if (seen)
-            return true;
+        if (hit == 0)
+            return;
+        if (ent.valid() && (ent == self || ent == prop))
+            return;
         const char* kind = "world";
         uint32_t et = 0;
         if (ent.valid()) {
@@ -2358,33 +3055,11 @@ void tick_trace(Slot& sl, int index)
             if (g.host.invoke_native(kNatGetEntityType, tc) == VISE_OK)
                 et = tc.return_u32(0);
             kind = et == 1 ? "ped" : et == 2 ? "vehicle" : "object";
-            if (et == 1 || et == 2) {
-                vise::NativeCall dc;
-                dc.push_handle(ent);
-                if (g.host.invoke_native(kNatIsEntityDead, dc) == VISE_OK && dc.return_bool(0)) {
-                    ts.hit_keys.push_back(key); // ignore corpses for the rest of this window
-                    return true;
-                }
-            }
         }
-        ts.hit_keys.push_back(key);
-        ts.hits++;
-        ts.events++;
-        const bool is_ped = kind[0] == 'p' && kind[1] == 'e' && kind[2] == 'd';
-        const bool power = ts.power;
-        if (is_ped) {
-            // arm dismemberment + impulse before the synchronous trace_hit event: the
-            // controller's APPLY_DAMAGE_TO_PED runs inside trace_emit and the engine
-            // roll (if the hit reaches the weapon-hit response) happens right there.
-            push_stagger(ent, from3, to3, speed, power);
-            arm_dismember(ts, speed);
-        }
-        trace_emit(ts, a, sample, kind, ent, coords, normal, speed, u);
-        return ts.events < kTraceMaxEventsPerWindow;
+        emit_hit(kind, ent, coords, normal, sample, speed, from3, to3, true);
     };
 
-    bool keep_going = true;
-    for (size_t i = 0; i < sample_count && keep_going; ++i) {
+    for (size_t i = 0; i < sample_count; ++i) {
         const vise::Vec3 p0 = p0s[i];
         const vise::Vec3 p1 = cur[i];
         const float fdx = p1.x - p0.x, fdy = p1.y - p0.y, fdz = p1.z - p0.z;
@@ -2397,11 +3072,60 @@ void tick_trace(Slot& sl, int index)
         for (int k = 1; k <= steps; ++k) {
             const float s = static_cast<float>(k) / static_cast<float>(steps);
             const vktrace::V3f seg_b = (k == steps) ? cur3 : vktrace::arc_point(arc, prev3, s);
-            if (!sweep_segment(seg_a, seg_b, static_cast<int>(i), speed)) {
-                keep_going = false;
-                break;
-            }
+            sweep_segment(seg_a, seg_b, static_cast<int>(i), speed);
             seg_a = seg_b;
+        }
+    }
+
+    // Analytic ped-capsule sweep over the densified cutting edge: independent of line-probe
+    // radius/occlusion and of frame rate up to the arc cap; one contact per ped per swing.
+    if (!ts.peds.empty() && !ts.dense.empty()) {
+        std::vector<vktrace::V3f> dense_p0(ts.dense.size()), dense_p1(ts.dense.size());
+        for (size_t j = 0; j < ts.dense.size(); ++j) {
+            const vise::Vec3 s = ts.dense[j];
+            const vktrace::V3f local{s.x, s.y, s.z};
+            dense_p0[j] = local_to_world(fp, local);
+            dense_p1[j] = local_to_world(fc, local);
+        }
+        static constexpr float kPedCapsuleRadius = 0.32f;
+        static constexpr float kPedCapsuleZ0 = 0.10f;
+        static constexpr float kPedCapsuleZ1 = 1.65f;
+        for (const auto& ped : ts.peds) {
+            char kb[40];
+            std::snprintf(kb, sizeof(kb), "p%llx", static_cast<unsigned long long>(ped.cped));
+            if (key_seen(kb))
+                continue;
+            const vktrace::V3f capA{ped.x, ped.y, ped.z + kPedCapsuleZ0};
+            const vktrace::V3f capB{ped.x, ped.y, ped.z + kPedCapsuleZ1};
+            bool hit_ped = false;
+            for (size_t j = 0; j < ts.dense.size() && !hit_ped; ++j) {
+                vktrace::V3f seg_a = dense_p0[j];
+                for (int k = 1; k <= steps; ++k) {
+                    const float s = static_cast<float>(k) / static_cast<float>(steps);
+                    const vktrace::V3f seg_b = (k == steps) ? dense_p1[j] : vktrace::arc_point(arc, dense_p0[j], s);
+                    vktrace::V3f contact{}, normal{};
+                    if (vktrace::segment_hits_capsule(seg_a, seg_b, capA, capB, kPedCapsuleRadius, contact, normal)) {
+                        const int src = ts.dense_src[j] < static_cast<int>(sample_count) ? ts.dense_src[j] : 0;
+                        const vise::Vec3 q0 = p0s[src], q1 = cur[src];
+                        const float ddx = q1.x - q0.x, ddy = q1.y - q0.y, ddz = q1.z - q0.z;
+                        const float speed = static_cast<float>(
+                            std::sqrt(ddx * ddx + ddy * ddy + ddz * ddz) / std::fmax(0.004, dt_wall));
+                        vise::NativeHandle ph{};
+                        std::memcpy(&ph, ped.handle, 16);
+                        TraceVec3 cp{}, nn{};
+                        cp.x = contact.x;
+                        cp.y = contact.y;
+                        cp.z = contact.z;
+                        nn.x = normal.x;
+                        nn.y = normal.y;
+                        nn.z = normal.z;
+                        emit_hit("ped", ph, cp, nn, src, speed, seg_a, seg_b, false);
+                        hit_ped = true;
+                        break;
+                    }
+                    seg_a = seg_b;
+                }
+            }
         }
     }
 }
@@ -2831,6 +3555,9 @@ void VISE_CALL on_tick(void*, double)
             plog(VISE_LOG_INFO, "vi-katana: dismember roll not reached for the last ped hit");
         }
     }
+    if (g.trace_arm.load(std::memory_order_acquire) != 0 &&
+        GetTickCount64() > g.trace_arm_until_ms.load(std::memory_order_relaxed))
+        g.trace_arm.store(0, std::memory_order_release);
     tick_focus_slowmo();
     free_retired();
 }
@@ -2876,6 +3603,10 @@ VISE_PLUGIN_ENTRY(const vise_host_api_v1* host, vise_plugin_info_v1* info)
     g.ped_skeleton = reinterpret_cast<PedSkeletonFn*>(g.base + kPedSkeleton.rva);
     g.bone_index = reinterpret_cast<BoneIndexFn*>(g.base + kBoneIndex.rva);
     g.parent_of = reinterpret_cast<ParentOfFn*>(g.base + kParentOf.rva);
+    if (check_fn(kAttackerFromHandle, "attacker_from_handle"))
+        g.attacker_lookup = reinterpret_cast<AttackerLookupFn*>(g.base + kAttackerFromHandle.rva);
+    if (check_fn(kPedToHandle, "ped_to_handle"))
+        g.ped_to_handle = reinterpret_cast<PedToHandleFn*>(g.base + kPedToHandle.rva);
 
     HMODULE self = nullptr;
     wchar_t path[MAX_PATH]{};
@@ -2934,7 +3665,28 @@ VISE_PLUGIN_ENTRY(const vise_host_api_v1* host, vise_plugin_info_v1* info)
         if (api.register_hook(kDbgReaction7c0Rva, &dbg_on_reaction7c0, &g_dbg_reaction7c0_original, &h,
                               kDbgReaction7c0Start) == VISE_OK)
             ++dbg_hooks;
-        plog(VISE_LOG_INFO, "vi-katana: hit-reaction debug hooks registered (%d/6)", dbg_hooks);
+        if (api.register_hook(kDbgGateRva, &dbg_on_gate, &g_dbg_gate_original, &h, kDbgGateStart) == VISE_OK)
+            ++dbg_hooks;
+        if (api.register_hook(kDbgGate2Rva, &dbg_on_gate2, &g_dbg_gate2_original, &h, kDbgGate2Start) == VISE_OK)
+            ++dbg_hooks;
+        if (api.register_hook(kDbgResolveRva, &dbg_on_resolve, &g_dbg_resolve_original, &h, kDbgResolveStart) == VISE_OK)
+            ++dbg_hooks;
+        if (api.register_hook(kDbgPostA0Rva, &dbg_on_post_a0, &g_dbg_post_a0_original, &h, kDbgPostA0Start) == VISE_OK)
+            ++dbg_hooks;
+        if (api.register_hook(kDbgPostB0Rva, &dbg_on_post_b0, &g_dbg_post_b0_original, &h, kDbgPostB0Start) == VISE_OK)
+            ++dbg_hooks;
+        if (api.register_hook(kDbgStockHitRva, &dbg_on_stock_hit, &g_dbg_stock_hit_original, &h, kDbgStockHitStart) ==
+            VISE_OK)
+            ++dbg_hooks;
+        if (api.register_hook(kDbgDavRva, &dbg_on_dav, &g_dbg_dav_original, &h, kDbgDavStart) == VISE_OK)
+            ++dbg_hooks;
+        vise_handle_t h_st{};
+        if (api.register_hook(kDbgStaggerRva, &dbg_on_stagger, &g_dbg_stagger_original, &h_st, kDbgStaggerStart) == VISE_OK)
+            ++dbg_hooks;
+        if (api.register_hook(kDbgWeaponRespRva, &dbg_on_weapon_resp, &g_dbg_weapon_resp_original, &h,
+                              kDbgWeaponRespStart) == VISE_OK)
+            ++dbg_hooks;
+        plog(VISE_LOG_INFO, "vi-katana: hit-reaction debug hooks registered (%d/15)", dbg_hooks);
     }
 
     api.register_tick(&on_tick, nullptr, &g.tick);
@@ -2947,6 +3699,10 @@ VISE_PLUGIN_ENTRY(const vise_host_api_v1* host, vise_plugin_info_v1* info)
 
 VISE_PLUGIN_SHUTDOWN(void*)
 {
+    if (g.full_limbs_state == 1) {
+        vikatana::slowmo::detail::restore_site(g.full_limbs_patch);
+        g.full_limbs_state = 0;
+    }
     g.slowmo.shutdown();
     if (g.host)
         g.host.log(VISE_LOG_INFO, "vi-katana: shutdown");

@@ -34,7 +34,7 @@ local SHOP_PRICE = 50 -- catalog_price_sp CURRENCY_CASH price for the Machete ca
 local SHOP_GRANT_TIMEOUT = 5.0 -- seconds for the async purchase grant to show as owned
 local SHOP_PROBE_INTERVAL = 1.0 -- seconds between ownership probes that refresh the shop menu label
 local ATTACK_CONTROL = 0x07CE1E61 -- GTA VI attack / melee control
-local SPAWN_KEY = "F4" -- spawns/enables the Katana (also a menu action)
+local SPAWN_KEY = "F9" -- spawns/enables the Katana (also a menu action; F4 opens the VISE menu)
 local MELEE_CONTROL = 0xB2F377E8 -- GTA VI alternate melee control
 local POWER_KEY = "F6" -- heavy/power key (hold while moving back to charge)
 local POWER_PAD = "Y" -- gamepad heavy/power button (hold while moving back to charge)
@@ -527,23 +527,25 @@ local DEFAULT_SOUND_SET = "katana"
 local MOVE_MIN = 1.0
 
 -- Trace profiles ---------------------------------------------------------------
--- Named prop-local blade edge samples (metres: origin at grip, blade +Y, edge +X).
--- A weapon profile references one by id (or `trace = false` / no profile = no trace).
--- Packs register their own under a unique id; the plugin accepts 1..32 samples per play.
+-- Named prop-local blade edge samples (metres: origin at grip, blade +Y, cutting edge -X;
+-- the thick +X side is the spine). Ring measurements from frost_spirit_blade (thin low-X
+-- vertex of each mesh ring; z thickness envelope center). A weapon profile references one
+-- by id (or `trace = false` / no profile = no trace). Packs register their own under a
+-- unique id; the plugin accepts 1..32 samples per play.
 local DEFAULT_TRACE_PROFILE = "katana_blade"
 local TRACE_PROFILES = {
     katana_blade = {
         label = "Katana cutting edge",
         samples = {
-            { 0.0180, 0.2800, 0.0004 }, -- just above the guard
-            { 0.0193, 0.3364, 0.0008 },
-            { 0.0244, 0.4385, 0.0012 },
-            { 0.0313, 0.5410, 0.0014 },
-            { 0.0406, 0.6400, 0.0016 },
-            { 0.0515, 0.7390, 0.0018 },
-            { 0.0624, 0.8230, 0.0020 },
-            { 0.0694, 0.8718, 0.0020 },
-            { 0.0704, 0.8925, 0.0020 }, -- tip
+            { -0.0150, 0.2800, -0.0006 }, -- cutting edge just above the guard
+            { -0.0119, 0.3600, -0.0005 },
+            { -0.0084, 0.4400, -0.0003 },
+            { -0.0009, 0.5400, 0.0002 },
+            { 0.0091, 0.6400, 0.0005 },
+            { 0.0215, 0.7400, 0.0008 },
+            { 0.0361, 0.8230, 0.0017 },
+            { 0.0515, 0.8729, 0.0020 },
+            { 0.0704, 0.8925, 0.0021 }, -- tip
         },
     },
 }
@@ -2728,20 +2730,11 @@ vise.events.on(TRACE_HIT, function(msg: any)
             end
         end
         local power = msg.power == 1 or msg.power == "1" or msg.power == true
-        if not lethal then
-            local ragdolled = false
-            if power and weapon_pref_get("hit_ragdoll") then
-                ragdolled = request_hit_ragdoll(target, true)
-                if ragdolled then
-                    hp_log = hp_log .. " ragdoll=1"
-                end
-            end
-            if not ragdolled and weapon_pref_get("hit_reaction") then
-                local front = ped_faces_hit(S.ped, target, x, y, z)
-                local tag = play_hit_reaction(target, power, front)
-                if tag then
-                    hp_log = hp_log .. " react=" .. tag
-                end
+        if not lethal and weapon_pref_get("hit_reaction") then
+            local front = ped_faces_hit(S.ped, target, x, y, z)
+            local tag = play_hit_reaction(target, power, front)
+            if tag then
+                hp_log = hp_log .. " react=" .. tag
             end
         end
         if settings.trace_fx then
@@ -4062,7 +4055,7 @@ refresh_labels = function()
         page:set_label("trace_damage", "Trace bonus damage: " .. tostring(math.floor(tonumber(weapon_pref_get("trace_damage")) or 0)) .. " HP per hit")
         page:set_label("debug_slow", "Debug slow-mo: " .. debug_slow_label(settings.debug_slow))
         page:set_label("weapon", weapon_menu_label())
-        page:set_label("spawn", string.format("Spawn & Enable %s  [F4]", active_weapon.label))
+        page:set_label("spawn", string.format("Spawn & Enable %s  [F9]", active_weapon.label))
         page:set_label("moveset_kit", kit_menu_label())
         page:set_label("sound_set", sound_set_menu_label())
         page:set_label("shop", shop_menu_label())
@@ -4085,7 +4078,7 @@ if MenuBridge then
             cycle_weapon()
             spawn_enable()
         end)
-        page:add_action("spawn", string.format("Spawn & Enable %s  [F4]", active_weapon.label), "Turns weapon mode ON and grants/equips the active weapon's carrier (same as pressing F4).", function()
+        page:add_action("spawn", string.format("Spawn & Enable %s  [F9]", active_weapon.label), "Turns weapon mode ON and grants/equips the active weapon's carrier (same as pressing F9).", function()
             spawn_enable()
         end)
         page:add_toggle("auto_grant", "Grant Katana once on first load", "On the first load after install, add and equip the active weapon's carrier automatically; later loads leave it in your inventory.", settings.auto_grant, function(on: boolean)

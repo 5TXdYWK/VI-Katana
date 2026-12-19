@@ -5,25 +5,21 @@
 // time 0 is frame 0, time pose_duration is the last frame). Sweep/blade geometry:
 //
 //   blade local frame (prop model space, metres): grip/origin at 0, blade along +Y, flats +-Z,
-//   and the cutting edge on -X (the thin wedge of the blade cross-section; the thick +X side is
-//   the spine). The controller supplies per-weapon sample points in that same prop-local frame
-//   on the `vi_katana:pose` play event (`trace_samples = "x,y,z;x,y,z;..."`, 1..kMaxSamples).
-//   kBladeSamples below is the built-in katana fallback (used when an older controller omits
-//   `trace_samples`) measured from the cutting-edge polyline of assets/katana/frost_spirit.obj
-//   blade mesh rings (material frost_spirit_blade, y 0.1706..0.8925):
-//     y=0.28 x=-0.0150 (interpolated just above the guard, which ends at y~0.256)
-//     y=0.36 x=-0.0119 | y=0.44 x=-0.0084 | y=0.54 x=-0.0009 | y=0.64 x=+0.0091
-//     y=0.74 x=+0.0215 | y=0.823 x=+0.0361 | y=0.8729 x=+0.0515 | tip y=0.8925 x=+0.0704
-//   (The edge curves toward +X with the sori; earlier builds sampled the +X spine by mistake.)
-//   The 9 fallback samples span 0.28..0.89 m from the grip with radial gaps <= 0.10 m (was 4
-//   samples, 0.22 m gaps); nothing samples the guard/ricasso below y=0.28.
+//   and the cutting edge on -X (the thin convex side of the blade cross-section; the thick +X
+//   side is the spine). The controller supplies per-weapon sample points in that same
+//   prop-local frame on the `vi_katana:pose` play event (`trace_samples = "x,y,z;x,y,z;..."`,
+//   1..kMaxSamples). kBladeSamples below is the built-in katana fallback (used when an older
+//   controller omits `trace_samples`) measured from the cutting-edge polyline of
+//   assets/katana/frost_spirit.obj blade mesh rings (material frost_spirit_blade, y
+//   0.1706..0.8925): the edge is the minimum-x (thin z) vertex of each ring; it starts at
+//   x=-0.0150 just above the guard and curves toward +X with the sori, ending at the tip.
 //
-//   Between two ticks the prop moves as a rigid body. The plugin also samples three prop
-//   anchors (origin, +X, +Y) each tick, reconstructs the relative rotation/translation from the
-//   previous tick's pose to the current one (ArcSweep) and sweeps each sample's previous->current
-//   path as `steps` chords along that rotation (steps = angle / 16 deg, capped at 4) instead of
-//   one straight chord. This keeps fast swings / low frame rates on the true arc: a 60 deg/tick
-//   chord at r=0.89 m cuts ~12 cm inside the arc, while 4 sub-chords stay within ~8 mm.
+//   Between two ticks the prop moves as a rigid body. The plugin samples three prop anchors
+//   (origin, +X, +Y) each tick, reconstructs the rigid frame, derives all blade sample world
+//   points from that frame, and sweeps each point's previous->current path as `steps` chords
+//   along the rotation arc (steps = angle / kArcStepRad, capped at kArcMaxSteps). Separate from
+//   the engine line probes, nearby ped capsules are tested analytically against a densified
+//   swept edge so thin/graze contacts and fast swings cannot tunnel between samples or chords.
 #pragma once
 
 #include <cmath>
@@ -37,6 +33,7 @@ namespace vktrace {
 
 constexpr int kSamples = 9;
 constexpr int kMaxSamples = 32;
+// Cutting-edge polyline of frost_spirit_blade (thin low-X side; matches the controller profile).
 constexpr float kBladeSamples[kSamples][3] = {
     {-0.0150f, 0.2800f, -0.0006f}, // cutting edge (-X side) just above the guard
     {-0.0119f, 0.3600f, -0.0005f},
@@ -48,11 +45,13 @@ constexpr float kBladeSamples[kSamples][3] = {
     {0.0515f, 0.8729f, 0.0020f},
     {0.0704f, 0.8925f, 0.0021f}, // tip
 };
-constexpr int kMaxEventsPerWindow = 12;
-
-// Arc sweep subdivision: one chord per ~16 degrees, at most 4 chords per tick.
-constexpr float kArcStepRad = 0.28f;
-constexpr int kArcMaxSteps = 4;
+constexpr int kMaxEventsPerWindow = 32;
+constexpr int kMaxWorldEventsPerWindow = 8;
+// Arc sweep subdivision: one chord per ~37 degrees, at most 6 chords per tick (covers
+// ~223 deg/tick; tip sagitta stays <= ~4.7 cm at the 6-step cap).
+constexpr float kArcStepRad = 0.65f;
+constexpr int kArcMaxSteps = 6;
+constexpr float kArcWrapAmbiguousRad = 2.6f; // ~149 deg: beyond this the shortest-arc sign may flip
 
 struct alignas(16) Vec3w {
     float x = 0.0f, y = 0.0f, z = 0.0f, w = 0.0f;
@@ -336,12 +335,12 @@ inline float knockback_speed(float speed, bool power)
         t = 1.0f;
     if (power)
         t = std::fmin(1.0f, t + 0.25f);
-    return 1.5f + 4.5f * t;
+    return 2.0f + 8.0f * t;
 }
 
 inline float knockback_up(float speed, bool power)
 {
-    return 0.35f * knockback_speed(speed, power);
+    return 0.40f * knockback_speed(speed, power);
 }
 
 // Engine dismemberment chance for one blade-trace ped hit: slow taps never dismember,
@@ -358,6 +357,110 @@ inline float dismember_chance(float speed, bool power)
     if (t > 1.0f)
         t = 1.0f;
     return 0.85f * t;
+}
+
+// Densify an ordered prop-local polyline so consecutive points are at most max_gap apart.
+// src_index receives the source segment index of each emitted point (for hit reporting).
+inline void densify_edge(const std::vector<V3f>& in, float max_gap, std::vector<V3f>& out, std::vector<int>* src_index = nullptr)
+{
+    out.clear();
+    if (src_index)
+        src_index->clear();
+    if (in.empty())
+        return;
+    if (in.size() == 1) {
+        out.push_back(in[0]);
+        if (src_index)
+            src_index->push_back(0);
+        return;
+    }
+    const float gap = max_gap > 1e-4f ? max_gap : 1e-4f;
+    for (size_t i = 0; i + 1 < in.size(); ++i) {
+        const V3f seg = vsub(in[i + 1], in[i]);
+        const float len = vlen(seg);
+        int parts = 1;
+        if (len > gap && std::isfinite(len))
+            parts = static_cast<int>(std::ceil(len / gap));
+        if (parts < 1)
+            parts = 1;
+        if (parts > 64)
+            parts = 64;
+        for (int k = 0; k < parts; ++k) {
+            const float t = static_cast<float>(k) / static_cast<float>(parts);
+            out.push_back(vadd(in[i], vmul(seg, t)));
+            if (src_index)
+                src_index->push_back(static_cast<int>(i));
+        }
+    }
+    out.push_back(in.back());
+    if (src_index)
+        src_index->push_back(static_cast<int>(in.size() - 1));
+}
+
+struct SegmentClosest {
+    float dist2 = 0.0f;
+    V3f a; // closest point on segment 1 (swept blade chord)
+    V3f b; // closest point on segment 2 (ped capsule axis)
+};
+
+// Closest points between two 3D segments (Ericson, Real-Time Collision Detection).
+inline SegmentClosest segment_segment_closest(V3f p1, V3f q1, V3f p2, V3f q2)
+{
+    const V3f d1 = vsub(q1, p1), d2 = vsub(q2, p2), r = vsub(p1, p2);
+    const float a = vdot(d1, d1), e = vdot(d2, d2), f = vdot(d2, r);
+    float s = 0.0f, t = 0.0f;
+    if (a <= 1e-12f && e <= 1e-12f) {
+        s = t = 0.0f;
+    } else if (a <= 1e-12f) {
+        s = 0.0f;
+        t = std::fmax(0.0f, std::fmin(1.0f, f / e));
+    } else {
+        const float c = vdot(d1, r);
+        if (e <= 1e-12f) {
+            t = 0.0f;
+            s = std::fmax(0.0f, std::fmin(1.0f, -c / a));
+        } else {
+            const float b = vdot(d1, d2);
+            const float denom = a * e - b * b;
+            s = denom > 1e-12f ? std::fmax(0.0f, std::fmin(1.0f, (b * f - c * e) / denom)) : 0.0f;
+            t = (b * s + f) / e;
+            if (t < 0.0f) {
+                t = 0.0f;
+                s = std::fmax(0.0f, std::fmin(1.0f, -c / a));
+            } else if (t > 1.0f) {
+                t = 1.0f;
+                s = std::fmax(0.0f, std::fmin(1.0f, (b - c) / a));
+            }
+        }
+    }
+    SegmentClosest out;
+    out.a = vadd(p1, vmul(d1, s));
+    out.b = vadd(p2, vmul(d2, t));
+    const V3f diff = vsub(out.a, out.b);
+    out.dist2 = vdot(diff, diff);
+    return out;
+}
+
+// Swept blade chord (a->b) against a ped capsule (segment c->d, radius). On contact returns
+// the contact point on the chord and an outward capsule normal.
+inline bool segment_hits_capsule(V3f a, V3f b, V3f c, V3f d, float radius, V3f& contact, V3f& normal)
+{
+    const SegmentClosest cl = segment_segment_closest(a, b, c, d);
+    if (!(cl.dist2 <= radius * radius))
+        return false;
+    contact = cl.a;
+    V3f n = vsub(cl.a, cl.b);
+    float len = vlen(n);
+    if (len > 1e-5f && std::isfinite(len)) {
+        normal = vmul(n, 1.0f / len);
+    } else {
+        V3f dir;
+        if (vnorm(vsub(b, a), dir))
+            normal = vmul(dir, -1.0f);
+        else
+            normal = V3f{0.0f, 0.0f, 1.0f};
+    }
+    return true;
 }
 
 // Position of a point rigidly attached to the prop at fraction s in [0,1] of the tick's motion.

@@ -87,9 +87,9 @@ static void test_clip_progress()
 static void test_blade_samples()
 {
     // Sample ordering + on the real cutting edge of frost_spirit.obj's blade material:
-    // y 0.1706..0.8925; the thin cutting edge is the -X side of the cross-section (the thick
-    // +X side is the spine) and curves toward +X with the sori, from -0.0158 at the guard to
-    // +0.0704 at the tip.
+    // y 0.2800..0.8925; the thin cutting edge is the low-X side (narrow z thickness on the
+    // mesh rings) and curves toward +X with the sori, from x=-0.0150 just above the guard to
+    // +0.0704 at the tip. The thick +X side is the spine.
     CHECK(vktrace::kBladeSamples[0][0] < -0.010f); // first sample is on the -X edge, not the spine
     for (int i = 0; i < vktrace::kSamples; ++i) {
         const float x = vktrace::kBladeSamples[i][0], y = vktrace::kBladeSamples[i][1], z = vktrace::kBladeSamples[i][2];
@@ -151,9 +151,10 @@ static void test_arc_sweep()
     using namespace vktrace;
     CHECK(arc_steps(0.0f) == 1);
     CHECK(arc_steps(0.05f) == 1);
-    CHECK(arc_steps(0.45f) == 2);  // ~25.8 deg
-    CHECK(arc_steps(1.047f) == 4); // 60 deg
-    CHECK(arc_steps(3.0f) == 4);   // capped
+    CHECK(arc_steps(0.45f) == 1);  // below one 0.65 rad chord
+    CHECK(arc_steps(1.047f) == 2); // 60 deg -> two chords
+    CHECK(arc_steps(3.0f) == 5);   // 171.9 deg -> five chords
+    CHECK(arc_steps(10.0f) == vktrace::kArcMaxSteps); // capped at 6
 
     const float th = 60.0f * 3.14159265358979f / 180.0f;
     const float c60 = std::cos(th), s60 = std::sin(th);
@@ -166,7 +167,7 @@ static void test_arc_sweep()
     CHECK(fp.valid && fc.valid);
     const ArcSweep a = arc_between(fp, fc);
     CHECK(a.valid);
-    CHECK(a.steps == 4);
+    CHECK(a.steps == 2);
     CHECK(std::fabs(a.angle - th) < 1e-4f);
 
     const V3f local{0.07f, 0.89f, 0.0f}; // blade tip in prop space
@@ -183,14 +184,15 @@ static void test_arc_sweep()
     CHECK(vlen(vsub(true_mid, chord_mid)) > 0.05f);
     CHECK(vlen(vsub(mid, chord_mid)) > 0.05f);
 
-    // every sub-step endpoint is on the arc: 4 sub-chords shrink the sagitta from ~12 cm to ~8 mm
+    // every sub-step endpoint is on the arc: 2 chords at 60 deg leave <= ~3.1 cm tip sagitta
+    // (the old 16 deg/4-chord scheme was tighter, but needed 7 chords at 59 m/s)
     V3f prev = p0;
     for (int k = 1; k <= a.steps; ++k) {
         const V3f q = arc_point(a, p0, static_cast<float>(k) / static_cast<float>(a.steps));
         const V3f q_mid = arc_point(a, p0, (static_cast<float>(k) - 0.5f) / static_cast<float>(a.steps));
         const V3f seg_mid = vmul(vadd(prev, q), 0.5f);
-        CHECK(vlen(vsub(prev, q)) < vlen(vsub(p0, p1)) * 0.35f); // sub-chords are much shorter than the full chord
-        CHECK(vlen(vsub(q_mid, seg_mid)) < 0.012f); // <= 15 deg sub-chords: <= ~8 mm sagitta at the tip
+        CHECK(vlen(vsub(prev, q)) < vlen(vsub(p0, p1)) * 0.60f); // sub-chords are shorter than the full chord
+        CHECK(vlen(vsub(q_mid, seg_mid)) < 0.032f);              // <= 30 deg sub-chords at the tip
         if (k == a.steps)
             CHECK(vlen(vsub(q, p1)) < 1e-4f);
         prev = q;
@@ -262,12 +264,12 @@ static void test_parse_samples()
 
 static void test_knockback()
 {
-    CHECK(std::fabs(vktrace::knockback_speed(2.0f, false) - 1.5f) < 1e-5f);
-    CHECK(std::fabs(vktrace::knockback_speed(34.0f, false) - 6.0f) < 1e-5f);
+    CHECK(std::fabs(vktrace::knockback_speed(2.0f, false) - 2.0f) < 1e-3f);
+    CHECK(std::fabs(vktrace::knockback_speed(34.0f, false) - 10.0f) < 1e-3f);
     CHECK(vktrace::knockback_speed(20.0f, true) >= vktrace::knockback_speed(20.0f, false));
-    CHECK(vktrace::knockback_speed(200.0f, true) <= 6.0f);
+    CHECK(vktrace::knockback_speed(200.0f, true) <= 10.0f);
     CHECK(vktrace::knockback_up(34.0f, false) > 0.0f);
-    CHECK(std::fabs(vktrace::knockback_speed(std::nanf(""), false) - 1.5f) < 1e-5f);
+    CHECK(std::fabs(vktrace::knockback_speed(std::nanf(""), false) - 2.0f) < 1e-3f);
 }
 
 static void test_dismember_chance()
@@ -283,6 +285,54 @@ static void test_dismember_chance()
     CHECK(vktrace::dismember_chance(INFINITY, false) == 0.0f);
 }
 
+static void test_segment_capsule()
+{
+    using namespace vktrace;
+    V3f contact{}, normal{};
+    // chord passes 0.30 m from a vertical ped capsule axis: hit at radius 0.30, miss at 0.20
+    const V3f capA{0.5f, 0.3f, 0.1f}, capB{0.5f, 0.3f, 1.65f};
+    CHECK(segment_hits_capsule({0.0f, 0.0f, 0.8f}, {1.0f, 0.0f, 0.8f}, capA, capB, 0.30f, contact, normal));
+    CHECK(std::fabs(contact.x - 0.5f) < 1e-4f && std::fabs(normal.y + 1.0f) < 1e-4f);
+    CHECK(!segment_hits_capsule({0.0f, 0.0f, 0.8f}, {1.0f, 0.0f, 0.8f}, capA, capB, 0.20f, contact, normal));
+
+    // chord fully inside the capsule (distance 0): contact around chord midpoint, unit normal
+    CHECK(segment_hits_capsule({0.2f, 0.3f, 0.8f}, {0.8f, 0.3f, 0.8f}, capA, capB, 0.32f, contact, normal));
+    CHECK(std::fabs(vlen(normal) - 1.0f) < 1e-4f);
+    CHECK(std::fabs(contact.x - 0.5f) < 1e-4f && std::fabs(contact.z - 0.8f) < 1e-4f);
+
+    // top cap (past the capsule axis endpoint) still counts within radius
+    CHECK(segment_hits_capsule({0.0f, 0.3f, 1.75f}, {1.0f, 0.3f, 1.75f}, capA, capB, 0.32f, contact, normal));
+    CHECK(!segment_hits_capsule({0.0f, 0.3f, 2.1f}, {1.0f, 0.3f, 2.1f}, capA, capB, 0.32f, contact, normal));
+
+    // zero-length chord (a point) against the capsule
+    CHECK(segment_hits_capsule({0.5f, 0.1f, 0.8f}, {0.5f, 0.1f, 0.8f}, capA, capB, 0.32f, contact, normal));
+    CHECK(!segment_hits_capsule({1.5f, 0.1f, 0.8f}, {1.5f, 0.1f, 0.8f}, capA, capB, 0.32f, contact, normal));
+}
+
+static void test_densify_edge()
+{
+    using namespace vktrace;
+    std::vector<V3f> out;
+    std::vector<int> src;
+    std::vector<V3f> in{{0.0f, 0.0f, 0.0f}, {0.0f, 1.0f, 0.0f}, {0.0f, 1.0f, 0.2f}};
+    densify_edge(in, 0.05f, out, &src);
+    CHECK(!out.empty() && out.size() == src.size());
+    CHECK(vlen(vsub(out.front(), in.front())) < 1e-6f);
+    CHECK(vlen(vsub(out.back(), in.back())) < 1e-6f);
+    float max_gap = 0.0f;
+    for (size_t i = 1; i < out.size(); ++i)
+        max_gap = std::fmax(max_gap, vlen(vsub(out[i], out[i - 1])));
+    CHECK(max_gap <= 0.0501f);
+    CHECK(out.size() >= 24);
+    CHECK(src.front() == 0 && src.back() == 2);
+
+    std::vector<V3f> one{{0.07f, 0.89f, 0.0f}};
+    densify_edge(one, 0.05f, out, &src);
+    CHECK(out.size() == 1 && src.size() == 1 && src[0] == 0);
+    densify_edge({}, 0.05f, out, &src);
+    CHECK(out.empty() && src.empty());
+}
+
 int main()
 {
     test_parse_windows();
@@ -292,6 +342,8 @@ int main()
     test_parse_samples();
     test_no_tunnel();
     test_arc_sweep();
+    test_segment_capsule();
+    test_densify_edge();
     test_dismember_chance();
     test_knockback();
     if (g_fail == 0)

@@ -363,7 +363,7 @@ T.test("packs cannot overwrite built-in or other packs' ids, and invalid definit
     T.wait(100)
     local m = last_play()
     T.equal(m.clip, "katana_attack_right")
-    T.truthy(string.match(m.trace_samples, "^0%.0180,0%.2800,") ~= nil, "built-in katana trace profile unchanged")
+    T.truthy(string.match(m.trace_samples, "^-0%.0150,0%.2800,") ~= nil, "built-in katana trace profile unchanged")
     melee(false)
     T.wait(1200)
 end)
