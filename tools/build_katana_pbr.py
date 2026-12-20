@@ -4,14 +4,14 @@ Pipeline:
   1. tools/katana_pbr.py generates the PBR maps (base colour, normal, ORM, spec/gloss).
   2. VISE stream_prop.py transplants the katana OBJ onto the vanilla action-camera donor
      geometry (default stock-model replacement, no palette).
-  3. Each texture becomes a .dgtex ADD file for the texswap VISE plugin, using a stock
-     `ttdb_weapons.ttpf` texture as the record template. Names get a `_N` suffix until
+  3. Each texture becomes a .dgtex ADD file for VISE's built-in vise-textures plugin
+     (mods/textures/), using a stock `ttdb_weapons.ttpf` texture as the record template. Names get a `_N` suffix until
      their 64-bit key sorts after the target pool's last key.
   4. The donor shader's DiffuseTex/SpecularTex/BumpTex keys are pointed at those textures.
 
 Outputs:
-  mods/stream/prop_am_camera_action_01a.zdr   (or addon/<name>.zdr with --addon)
-  plugins/texswap/{basecolor,normal,specular}.dgtex  (unless --no-pool)
+  mods/stream/addon/vi_katana_prop.zdr
+  mods/textures/vi_katana_{basecolor,normal,specular}.dgtex  (unless --no-pool)
 """
 import argparse
 import importlib
@@ -100,7 +100,7 @@ def main():
     ap.add_argument("--obj", default=str(DEFAULT_OBJ), help="katana OBJ")
     ap.add_argument("--out", default=str(ROOT / "mods" / "stream"), help="stream output folder for the .zdr")
     ap.add_argument("--game", default=str(DEFAULT_GAME), help="GTA VI game folder (for the stock template pool)")
-    ap.add_argument("--dgtex-out", default=str(ROOT / "plugins" / "texswap"), help="output folder for .dgtex texture files")
+    ap.add_argument("--dgtex-out", default=str(ROOT / "mods" / "textures"), help="output folder for .dgtex texture files")
     ap.add_argument("--no-pool", action="store_true", help="skip writing .dgtex texture files (only build the .zdr)")
     ap.add_argument("--no-regenerate-maps", action="store_true", help="use existing PBR PNGs instead of regenerating them")
     ap.add_argument("--source-m", default=str(katana_pbr.DEFAULT_SOURCE_M), help="Skyrim _m DDS used for detail variation (optional)")
@@ -211,7 +211,7 @@ def main():
             if len(raw) != lay.size:
                 raise SystemExit(f"{logical}: encoded size {len(raw)} != layout size {lay.size}")
             pieces = ttpf_pool.template_pieces(pool, rec, lay.size) or ttpf_pool.level_pieces(lay)
-            out = dgtex_out / f"{logical}.dgtex"
+            out = dgtex_out / f"vi_katana_{logical}.dgtex"
             ttpf_pool.write_dgtex(out, s["key"], rec, lay.tile, s["pool_rel"], raw, pieces)
             print(f"{out}: adds {s['name']} key 0x{s['key']:016X} nameHash 0x{s['name_hash']:08X} "
                   f"{w}x{h} {mips} mips fmt {fmt} mode {mode} pieces {pieces} ({len(raw)} B)")

@@ -250,7 +250,7 @@ the VISE cloned-prop route documented in the project README and
   name. This file is shared by every prop cloned from the same donor archetype;
   two independent packs must ship the same merged archetype list, or use a
   different donor archetype. Keep unique model and texture keys.
-- `plugins/texswap/*.dgtex` — runtime PBR texture adds served by `texswap.asi`
+- `mods/textures/vi_katana_*.dgtex` – runtime PBR texture adds (and the Katana icon/card UI replacements) served by VISE 0.9+ `vise-textures.asi`
   (template rules and pool/key constraints are in `docs/TEXTURES.md`).
 
 Each pack's `attach` offsets and `trace_profile` sample coordinates are in the

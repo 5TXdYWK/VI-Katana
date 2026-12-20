@@ -3,15 +3,17 @@
 Output: dist/VI-Katana-v1.0.zip
 Layout (extract into the VISE root folder: VODKA root, or bin/ on larp-more-better):
     plugins/vi-katana.asi
-    plugins/texswap.asi
-    plugins/texswap/{basecolor,normal,specular}.dgtex + LICENSE/NOTICE
+    mods/textures/vi_katana_{basecolor,normal,specular}.dgtex
+    mods/textures/vi_katana_wheel_{icon,card}.dgtex
     scripts/vi_katana.luau
     scripts/vi_katana/poses/*.vian
-    mods/stream/prop_am_camera_action_01a.zdr
+    mods/stream/addon/vi_katana_prop.zdr
+    mods/stream/am_electronics.ztyp
     README.md
 
-The three textures are added at runtime to the stock weapons pool by texswap.asi; no game
-file is modified.
+The three prop textures are added to the stock prop pool and the two UI textures
+replace the stock Machete weapon icon/card at runtime through VISE's built-in
+vise-textures.asi (VISE 0.9.x, from mods/textures/*.dgtex); no game file is modified.
 """
 import os
 import zipfile
@@ -62,13 +64,11 @@ def main():
         # Cloned prop model + stock archetype override built by tools/build_katana_pbr.py.
         add(zf, os.path.join(ROOT, "mods", "stream", "addon", "vi_katana_prop.zdr"), "mods/stream/addon/vi_katana_prop.zdr")
         add(zf, os.path.join(ROOT, "mods", "stream", "am_electronics.ztyp"), "mods/stream/am_electronics.ztyp")
-        # Runtime texture add-on (texswap.asi, GPL-3.0) and its generated .dgtex files.
-        ts = os.path.join(ROOT, "third_party", "texswap")
-        add(zf, os.path.join(ts, "texswap.asi"), "plugins/texswap.asi")
-        add(zf, os.path.join(ts, "LICENSE"), "plugins/texswap/LICENSE")
-        add(zf, os.path.join(ts, "NOTICE.md"), "plugins/texswap/NOTICE.md")
-        for name in ("basecolor.dgtex", "normal.dgtex", "specular.dgtex"):
-            add(zf, os.path.join(ROOT, "plugins", "texswap", name), "plugins/texswap/" + name)
+        # Runtime texture add/replace files for VISE 0.9+'s built-in vise-textures.asi (DGTX v2):
+        # three prop PBR adds plus the Katana inventory icon/card replacing the stock Machete UI art.
+        for name in ("vi_katana_basecolor.dgtex", "vi_katana_normal.dgtex", "vi_katana_specular.dgtex",
+                     "vi_katana_wheel_icon.dgtex", "vi_katana_wheel_card.dgtex"):
+            add(zf, os.path.join(ROOT, "mods", "textures", name), "mods/textures/" + name)
         add(zf, os.path.join(ROOT, "README.md"), "README.md")
         add(zf, os.path.join(ROOT, "LICENSE"), "LICENSE")
         pack_doc = os.path.join(ROOT, "docs", "MELEE_PACKS.md")

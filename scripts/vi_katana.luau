@@ -29,6 +29,8 @@ local KATANA_ID = "katana"
 local BUILTIN_OWNER = "builtin"
 local MAX_TRACE_SAMPLES = 32
 local CARRIER = 0xED6E6008 -- weaponspec_melee_machete_default: the native melee carrier
+local MACHETE_LABEL_HASH = 0xED6E6008 -- idb_weapon label key (VISE 0.9+ gameui.text_override)
+local MACHETE_MODEL_NAME = "w_me_machete_01" -- stock carrier world model, swapped to the active prop
 local WALLET = 0x96F2DE61 -- PATHSET_PLAYER_CURRENCY bucket read/debited by VISE::_ADD_CASH
 local SHOP_PRICE = 50 -- catalog_price_sp CURRENCY_CASH price for the Machete carrier
 local SHOP_GRANT_TIMEOUT = 5.0 -- seconds for the async purchase grant to show as owned
@@ -1757,6 +1759,9 @@ local S = {
     grant_next = 0.0,
     grant_tries = 0,
     grant_now = false,
+    model_swap = nil :: any?, -- active world model swap { x, y, z, radius, old_h, new_h }
+    model_swap_logged = false,
+    carrier_was_owned = false, -- previous tick's carrier ownership, for drop detection
     shop_request = false, -- purchase asked from the menu/event hook, handled next tick
     shop_pending = false, -- purchase grant requested, waiting for ownership
     shop_pending_until = 0.0,
@@ -2328,6 +2333,104 @@ local function restore_stock_melee()
     end
 end
 
+local label_override_on = false
+local label_next_try = 0.0
+
+-- VISE 0.9+: show "Katana" instead of the stock "Machete" name in the game's
+-- weapon UI while our built-in Katana mode owns the carrier slot. Text overrides
+-- are process-global until cleared; clear them whenever the mode/weapon is off.
+local function set_katana_label(on: boolean)
+    if label_override_on == on then
+        return
+    end
+    local gui = vise.gameui
+    if type(gui) ~= "table" then
+        return
+    end
+    if on then
+        if type(gui.text_override) ~= "function" then
+            return
+        end
+        local now = S.clock
+        if now < label_next_try then
+            return
+        end
+        label_next_try = now + 0.5
+        local ok, applied = pcall(gui.text_override, MACHETE_LABEL_HASH, "Katana")
+        if ok and applied == true then
+            label_override_on = true
+            vise.log(TAG .. "weapon label override active: Machete -> Katana (vise.gameui.text_override)")
+        end
+    else
+        if type(gui.text_clear) == "function" then
+            pcall(gui.text_clear, MACHETE_LABEL_HASH)
+        end
+        label_override_on = false
+        label_next_try = 0.0
+    end
+end
+
+-- World identity: swap the stock Machete world model to the active prop in a
+-- radius around the player, so a dropped Machete pickup renders as the Katana
+-- prop (its pickup data still grants the carrier, which the mod overlays again).
+local MODEL_SWAP_RADIUS = 60.0
+local MODEL_SWAP_REFRESH = 25.0
+
+local function remove_katana_model_swap()
+    local sw = S.model_swap
+    if not sw then
+        return
+    end
+    S.model_swap = nil
+    S.model_swap_logged = false
+    call("ENTITY::REMOVE_MODEL_SWAP", "v3,f32,u64,u64,b->", sw.x, sw.y, sw.z, sw.radius, sw.old_h, sw.new_h, true)
+end
+
+local function install_katana_model_swap(x: number, y: number, z: number, radius: number)
+    remove_katana_model_swap()
+    if active_weapon.id ~= KATANA_ID then
+        return
+    end
+    local name, new_h = valid_model()
+    if not new_h then
+        return
+    end
+    local ok_old, old_h = pcall(vise.mm3_64, MACHETE_MODEL_NAME)
+    if not ok_old or type(old_h) ~= "string" then
+        return
+    end
+    call("STREAMING::REQUEST_MODEL", "u64->", new_h)
+    call("ENTITY::CREATE_MODEL_SWAP", "v3,f32,u64,u64,b->", x, y, z, radius, old_h, new_h, true)
+    S.model_swap = { x = x, y = y, z = z, radius = radius, old_h = old_h, new_h = new_h }
+    if not S.model_swap_logged then
+        S.model_swap_logged = true
+        vise.log(TAG .. "world model swap active: " .. MACHETE_MODEL_NAME .. " -> " .. tostring(name) .. " (drops use the Katana prop)")
+    end
+end
+
+local function tick_katana_model_swap(ped: string, want: boolean, refresh_drop: boolean)
+    if not want then
+        remove_katana_model_swap()
+        return
+    end
+    local ok, x, y, z = call("ENTITY::GET_ENTITY_COORDS", "h,b->v3", ped, false)
+    if not ok or not finite_number(x) or not finite_number(y) or not finite_number(z) then
+        return
+    end
+    local sw = S.model_swap
+    if refresh_drop or not sw then
+        if refresh_drop then
+            vise.log(TAG .. "drop detected: refreshing world model swap to the Katana prop")
+        end
+        install_katana_model_swap(x, y, z, MODEL_SWAP_RADIUS)
+        return
+    end
+    local dx, dy, dz = x - sw.x, y - sw.y, z - sw.z
+    if dx * dx + dy * dy + dz * dz >= MODEL_SWAP_REFRESH * MODEL_SWAP_REFRESH then
+        install_katana_model_swap(x, y, z, MODEL_SWAP_RADIUS)
+    end
+end
+
 local function cleanup(ped: string?, stop_pose: boolean)
     focus_stop()
     S.trace_victims = {}
@@ -2730,11 +2833,20 @@ vise.events.on(TRACE_HIT, function(msg: any)
             end
         end
         local power = msg.power == 1 or msg.power == "1" or msg.power == true
-        if not lethal and weapon_pref_get("hit_reaction") then
-            local front = ped_faces_hit(S.ped, target, x, y, z)
-            local tag = play_hit_reaction(target, power, front)
-            if tag then
-                hp_log = hp_log .. " react=" .. tag
+        if not lethal then
+            local ragdolled = false
+            if power and weapon_pref_get("hit_ragdoll") then
+                ragdolled = request_hit_ragdoll(target, true)
+                if ragdolled then
+                    hp_log = hp_log .. " ragdoll=1"
+                end
+            end
+            if not ragdolled and weapon_pref_get("hit_reaction") then
+                local front = ped_faces_hit(S.ped, target, x, y, z)
+                local tag = play_hit_reaction(target, power, front)
+                if tag then
+                    hp_log = hp_log .. " react=" .. tag
+                end
             end
         end
         if settings.trace_fx then
@@ -3868,6 +3980,7 @@ local function tick(dt: number)
     if not vise.native.available() then
         return
     end
+    set_katana_label(settings.enabled and active_weapon.id == KATANA_ID)
     focus_fx_tick(step)
     hello_tick(step)
 
@@ -3908,6 +4021,8 @@ local function tick(dt: number)
         spawn_enable()
     end
     if not settings.enabled then
+        remove_katana_model_swap()
+        S.carrier_was_owned = false
         focus_stop()
         restore_stock_melee()
         restore_stock_damage()
@@ -3916,6 +4031,14 @@ local function tick(dt: number)
         end
         sweep_props(S.clock)
         return
+    end
+    local okv, in_vehicle = call("PED::IS_PED_IN_ANY_VEHICLE", "h,b->b", ped, false)
+    do
+        local owned_now = carrier_owned(ped)
+        local dropped = S.carrier_was_owned and not owned_now
+        S.carrier_was_owned = owned_now
+        local want_swap = active_weapon.id == KATANA_ID and not (okv and in_vehicle == true)
+        tick_katana_model_swap(ped, want_swap, dropped and want_swap)
     end
 
     -- First-run grant: one request at a time, confirmed by ownership before
@@ -3945,7 +4068,6 @@ local function tick(dt: number)
         end
     end
 
-    local okv, in_vehicle = call("PED::IS_PED_IN_ANY_VEHICLE", "h,b->b", ped, false)
     local carrier = current_weapon(ped) == active_weapon.carrier and not (okv and in_vehicle == true)
     S.active = carrier
 
@@ -4306,6 +4428,8 @@ vise.on_unload(function(reason: string)
     if reason == "shutdown" then
         return
     end
+    remove_katana_model_swap()
+    set_katana_label(false)
     cleanup(S.ped, true)
     discard_stored_prop()
     focus_fx_hard_clear()

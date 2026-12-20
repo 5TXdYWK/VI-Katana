@@ -7,7 +7,7 @@ This is the working recipe for custom model textures on GTA VI 1.0.2.1 with VISE
 For each texture an existing donor model slot already uses:
 
 1. **Clone the donor model under a new model name** (do not replace the stock model).
-2. **Add each new texture with `texswap.asi` + `.dgtex`**, targeting the **same stock `.ttpf` pool as the slot's original texture**.
+2. **Add each new texture with VISE 0.9+'s `vise-textures.asi` + `.dgtex`**, targeting the **same stock `.ttpf` pool as the slot's original texture**.
 3. Use the **slot's original stock texture as the template** for the `.dgtex` (same size, format, mips, tile mode, record).
 4. Make sure the new texture key is **greater than the target pool's last key** and, for a sharded pool `*_i_n.ttpf`, **satisfies `key & n == i`**.
 5. Patch the cloned model's shader texture record with the final name's `joaat(name)` (32-bit hash) and `mm3_64(name)` (64-bit store key).
@@ -19,7 +19,7 @@ Do not add prop textures to `ttdb_weapons.ttpf` just because it is unsharded; th
 
 ### 1. Runtime texture add plugin
 
-`texswap.asi` (from `extralifemike/gta6-texture-swap`, GPL-3.0; bundled at `third_party/texswap/texswap.asi`) hooks DirectStorage and serves:
+VISE 0.9+'s first-party `vise-textures.asi` hooks DirectStorage and serves `.dgtex` files from `<runner>/mods/textures/`:
 
 - the extended `ETPF` index (header, records, keys),
 - a longer chunk table,
@@ -28,19 +28,21 @@ Do not add prop textures to `ttdb_weapons.ttpf` just because it is unsharded; th
 No game file is modified. Install:
 
 ```
-<runner>/plugins/texswap.asi
-<runner>/plugins/texswap/*.dgtex
-<runner>/plugins/texswap/LICENSE
-<runner>/plugins/texswap/NOTICE.md
+<runner>/plugins/vise-textures.asi   (bundled with VISE 0.9.1)
+<runner>/mods/textures/vi_katana_basecolor.dgtex
+<runner>/mods/textures/vi_katana_normal.dgtex
+<runner>/mods/textures/vi_katana_specular.dgtex
+<runner>/mods/textures/vi_katana_wheel_icon.dgtex   (REPLACE stock Machete inventory/wheel icon)
+<runner>/mods/textures/vi_katana_wheel_card.dgtex   (REPLACE stock Machete weapon card)
 ```
 
-`texswap.asi` looks for the game at `<runner-parent>/game`. On this machine the runner is `C:\Vidya\vodka` so create a junction:
+`vise-textures.asi` reads stock pools from the game folder (`<runner-parent>/game` on this machine) and looks for `.dgtex` files in `<runner>/mods/textures/`. The runner is `C:\Vidya\vodka`; the game junction is:
 
 ```powershell
 New-Item -ItemType Junction -Path C:\Vidya\game -Target C:\Vidya\GTA6.Xbox.v1.0.2.1-CYBERLEEK
 ```
 
-Its log is `<runner>/plugins/texswap/texswap.log`.
+Its log lines are prefixed `[vise-textures]` in `<runner>/vise.log`.
 
 ### 2. Clone the model; do not replace the stock model
 
@@ -101,7 +103,7 @@ Custom templates (for example 1024×1024 BC7 from another pool) produced `.dgtex
 
 ### 4. Key ordering and shard rule (important)
 
-A pool's `ETPF` keys are sorted ascending. `texswap.asi` only accepts an `ADD` key that is strictly greater than the pool's last key. `dgtex.py make add` appends `_1`, `_2`, ... to `NEW_NAME` until `mm3_64(name) > pool_last_key` and the key is not already used.
+A pool's `ETPF` keys are sorted ascending. `vise-textures.asi` only accepts an `ADD` key that is strictly greater than the pool's last key. `dgtex.py make add` appends `_1`, `_2`, ... to `NEW_NAME` until `mm3_64(name) > pool_last_key` and the key is not already used.
 
 **Sharded pools** (`ttdb_props_0_3`, `ttdb_props_1_3`, `ttdb_props_2_3`, `ttdb_props_3_3`, etc.) have a further rule. For a file `*_i_n.ttpf`, every key in the stock pool satisfies:
 
@@ -136,6 +138,7 @@ cd VI-Katana
 python -I tools\katana_pbr.py                         # regenerate PBR maps
 python -I tools\build_katana_pbr.py --game "C:\Vidya\GTA6.Xbox.v1.0.2.1-CYBERLEEK"
 python -I tools\test_katana_pbr.py                   # dgtex header/pool/shard/decode + zdr slot checks
+python -I tools\build_katana_ui.py --game "C:\Vidya\GTA6.Xbox.v1.0.2.1-CYBERLEEK"
 ```
 
 Outputs:
@@ -143,18 +146,20 @@ Outputs:
 ```
 mods/stream/addon/vi_katana_prop.zdr
 mods/stream/am_electronics.ztyp
-plugins/texswap/basecolor.dgtex
-plugins/texswap/normal.dgtex
-plugins/texswap/specular.dgtex
+mods/textures/vi_katana_basecolor.dgtex
+mods/textures/vi_katana_normal.dgtex
+mods/textures/vi_katana_specular.dgtex
+mods/textures/vi_katana_wheel_icon.dgtex
+mods/textures/vi_katana_wheel_card.dgtex
 ```
 
-Then copy those to the runner (`mods/stream/...` and `plugins/texswap/`) and package with `tools/package_katana.py`. The installed test machine has the junction `C:\Vidya\game`, `texswap.asi`, the three `.dgtex` files, the cloned `.zdr`, `am_electronics.ztyp`, and the script `PROP_MODELS = { "vi_katana_prop" }`.
+Then copy those to the runner (`mods/stream/...` and `mods/textures/`) and package with `tools/package_katana.py`. The installed test machine has the junction `C:\Vidya\game`, VISE 0.9.1's `vise-textures.asi`, the five `.dgtex` files, the cloned `.zdr`, `am_electronics.ztyp`, and the script `PROP_MODELS = { "vi_katana_prop" }`. `build_katana_ui.py` builds the two REPLACE files from the generated `assets/katana/ui/katana_{icon,card}.png`: `weaponspec_melee_machete_default` (`0x35033DB14F5A016E`, 512x256 BC7_UNORM, mode 0 = 64 KiB tiles) and `GRID_SML_L_WPN_melee_machete` (`0xF2C2DCC9AD9F7330`, 512x256 BC1_UNORM, mode 2 = 4 KiB tiles) in `data\ttdb\ui\ttdb_ui.ttpf`. The mode-0 icon uses VISE `ttpf.cpp`'s Gfx10 `blockPattern` (`xyxyyxyxyxyx` for 16-byte elements); the Python `PATTERNS_64K` layout does not match the live `ttdb_ui` store, so do not re-tile that target with the generic Python layout. The generic 4 KiB layout matches the live store for mode 2.
 
 ## Validating a new weapon
 
 1. `tools/test_katana_pbr.py` (adapted for the new weapon): checks each `.dgtex` header/record matches its stock template, key > pool last key, shard rule, piece sizes sum to the texture data, mip 0 decodes to the source image, and the `.zdr` slots carry the expected key and `joaat(name)`.
 2. Optional: compare the generated `.dgtex` 512-byte header byte-for-byte with `dgtex.py make add` output; they should match exactly. Data differs only by BC1 compressor choices if you use Pillow instead of the repo encoder.
-3. Launch through VISE and check `plugins/texswap/texswap.log`:
+3. Launch through VISE and check `[vise-textures]` lines in `vise.log`:
    - startup lines `adding <key> ... from <slot>.dgtex` for each target pool,
    - `the game opened ...ttpf`,
    - `swapped the chunk table`,
@@ -164,20 +169,21 @@ Then copy those to the runner (`mods/stream/...` and `plugins/texswap/`) and pac
 
 ## Pitfalls discovered (quick list)
 
-- Patching `platform.ttpf` statically or with wrong `ETPF` metadata gave offline-valid pools that the game did not bind. Use `texswap.asi` and real stock-template `.dgtex` files.
+- Patching `platform.ttpf` statically or with wrong `ETPF` metadata gave offline-valid pools that the game did not bind. Use `vise-textures.asi` and real stock-template `.dgtex` files.
 - Stock-model replacement (`<donor>.zdr`) did not resolve custom textures. Clone the model (`--stock-typ`) and spawn the new model name at runtime.
 - `ttdb_weapons.ttpf` is not the right pool for a prop's textures even though keys load; use the donor's original pool/shard (`ttdb_props_1_3` / `_2_3`).
 - A key that sorts after the pool's last key can still be in the wrong shard; check `key & n == i` for `*_i_n.ttpf`.
 - Custom 1024 BC7 templates that differed from the slot's stock template produced reads but no visible texture; use the slot's own original stock template.
 - Near-black monochrome source atlases look untextured in game; check the actual albedo pixels and relight/colourise if needed.
-- `texswap.asi` is GPL-3.0; keep its LICENSE/NOTICE alongside the binary. The repo's Python tools also carry GPL-3.0 from OpenRAGE (`dgtex_layout.py`); our own `tools/ttpf_pool.py` writer was written from the format description, not copied.
+- VISE 0.9+'s `vise-textures.asi` is bundled with VISE (no third-party texswap plugin is shipped or needed). The repo's Python tools carry their own upstream licenses; our own `tools/ttpf_pool.py` writer was written from the format description, not copied.
 
 ## Reference files and tools
 
-- `tools/build_katana_pbr.py` — clone build, template selection, shard-aware naming, `.dgtex` writing, ZDR slot patch.
+- `tools/build_katana_pbr.py` – clone build, template selection, shard-aware naming, `.dgtex` writing, ZDR slot patch.
+- `tools/build_katana_ui.py` – Katana icon/card artwork + exact mode-0/mode-2 tiled `.dgtex` REPLACE builds and detile self-check.
 - `tools/ttpf_pool.py` — stock pool reader, descriptor helper, Gfx10 layout, BC7 encoder, `.dgtex` writer.
 - `tools/test_katana_pbr.py` — offline checks.
 - `tools/katana_pbr.py` — material-mask PBR map generation and colourisation.
-- `third_party/texswap/` — `texswap.asi` binary + GPL-3.0 LICENSE/NOTICE.
-- Upstream reference: https://github.com/extralifemike/gta6-texture-swap (`tool/dgtex.py`, `plugin/src/texswap.cpp`).
+- `vise-textures.asi` – bundled with VISE 0.9.1; no third-party texswap is shipped.
+- VISE 0.9.1 reference: `plugins/vise-textures/README.md` and `docs/custom-textures.md`.
 - Format references: `vicerpf` `docs/FORMAT.md` ("Texture stores"), OpenRAGE `rage-formats/src/texture/ttpf`.

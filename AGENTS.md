@@ -7,19 +7,19 @@ This repo is the standalone **VI Katana** VISE mod for **GTA VI 1.0.2.1** on the
 | What | Where |
 | --- | --- |
 | Workspace / repo | clone of `5TXdYWK/VI-Katana` (other VISE mods are separate repos indexed at `5TXdYWK/vise-mods`) |
-| Live runner | `C:\Vidya\vodka` — VODKA bundle with **VISE 0.7.1** (`vise-bundle.json`), ABI 1.1 |
-| Stock game data (read-only) | `C:\Vidya\GTA6.Xbox.v1.0.2.1-CYBERLEEK`; junction `C:\Vidya\game` points at it (texswap looks in `<runner-parent>\game`) |
+| Live runner | `C:\Vidya\vodka` — VODKA bundle with **VISE 0.9.1** (`vise-bundle.json`), ABI 1.1 |
+| Stock game data (read-only) | `C:\Vidya\GTA6.Xbox.v1.0.2.1-CYBERLEEK`; junction `C:\Vidya\game` points at it (vise-textures game data in `<runner-parent>\game`) |
 | VISE source | `C:\Vidya\VISE` — working tree is on an old feature branch (no `scripts\stream-prop`, not built). Local `origin/main` ref (0.6.0) has `scripts\stream-prop` but is still behind the installed 0.7.1 bundle; `git fetch` and verify against the live runtime before trusting it |
 | Scratch / research | `C:\Vidya\vise_mods\_work\<topic>\` (gitignored scratch in the workspace) — extractions, prototypes, one-off scripts |
 
 Live runner layout (`C:\Vidya\vodka`):
 
 - `scripts\<mod>.luau` controllers; `scripts\<mod>\` assets (poses, sounds, tests); saved settings in `scripts\.data\<mod>.json`
-- `plugins\<mod>.asi`; `plugins\texswap\*.dgtex` + `texswap.log`
+- `plugins\<mod>.asi`; `mods\textures\vi_katana_*.dgtex` served by VISE 0.9+ `vise-textures.asi` (three PBR adds + `vi_katana_wheel_{icon,card}.dgtex` replacing stock Machete UI textures)
 - `mods\stream\` streamed models / overrides (runtime clones under `mods\stream\addon\`)
-- logs: `vise.log` (runner), `plugins\texswap\texswap.log`
+- logs: `vise.log` (runner; `[vise-textures]` lines for runtime texture adds)
 
-Toolchain: git, Python 3.13 (`PIL`, `numpy`), Node, Rust, VS 2022 Community MSVC x64 (`C:\Program Files\Microsoft Visual Studio\2022\Community\VC\Auxiliary\Build\vcvars64.bat`). Not built/available right now: `cmake`, `luau`, `lune`, `vise-mod-test.exe`. `tools\test_katana_pbr.py` imports VISE's `scripts\stream-prop` helpers and fails against the current `C:\Vidya\VISE` working tree.
+Toolchain: git, Python 3.13 (`PIL`, `numpy`), Node, Rust, VS 2022 Community MSVC x64 (`C:\Program Files\Microsoft Visual Studio\2022\Community\VC\Auxiliary\Build\vcvars64.bat`). VISE 0.9.1 Developer SDK (downloaded under `_work\vise_091_dist\sdk\VISE-Offline-Luau-0.1.0-windows-x64`) provides `bin\vise-mod-test.exe`, `scripts\lib` and `profiles\natives.1.0.2.1.json` for the Luau suite. `cmake`, `luau`, `lune` are not installed. `tools\test_katana_pbr.py` imports VISE's `scripts\stream-prop` helpers; set `VISE_ROOT` to a VISE 0.9.1 source tree (e.g. `_work\vise-091`) because the old `C:\Vidya\VISE` working tree lacks them.
 
 ## Deploying to VODKA
 
@@ -27,7 +27,7 @@ Toolchain: git, Python 3.13 (`PIL`, `numpy`), Node, Rust, VS 2022 Community MSVC
 2. Never overwrite a plugin while the game is running. Check `Get-Process vodka` (and the game exe) first; restart the game fully after plugin or menu-registration changes.
 3. Keep the package in sync: rebuild `dist\<Mod>-<version>.zip`, run the project's tests, update the project's `README.md`/docs.
 4. Push to `origin main` as a normal fast-forward commit only when asked. Never force-push.
-5. You cannot see the game or hear audio. Say what you could not test and what the risk is, and ask the user to check `vise.log` / `texswap.log` / in-game behavior.
+5. You cannot see the game or hear audio. Say what you could not test and what the risk is, and ask the user to check `vise.log` / in-game behavior.
 
 ## Hard-won pitfalls (VISE 0.7.x)
 
@@ -50,10 +50,12 @@ Toolchain: git, Python 3.13 (`PIL`, `numpy`), Node, Rust, VS 2022 Community MSVC
 - Textures — the verified route (do not regress; full recipe in `docs\TEXTURES.md`):
   - Never patch stock `platform.ttpf` or replace a stock prop model.
   - Spawn a **runtime clone** (`mods\stream\addon\<name>.zdr` + `.ztyp` archetype override, model name registered in the controller).
-  - Use bundled `texswap.asi` (from `extralifemike/gta6-texture-swap`, GPL-3.0, in `third_party\texswap\`) and emit `.dgtex` ADD files into `plugins\texswap\` targeting the same pool/shard as the donor prop's own textures.
+  - Use VISE 0.9+'s built-in `vise-textures.asi` and emit `.dgtex` ADD files into `<runner>\mods\textures\` (this repo: `mods\textures\vi_katana_{basecolor,normal,specular}.dgtex`) targeting the same pool/shard as the donor prop's own textures. Do not install standalone `texswap.asi` beside `vise-textures.asi` (they hook the same DirectStorage slots).
+  - UI identity textures: `mods\textures\vi_katana_wheel_icon.dgtex` (REPLACE `weaponspec_melee_machete_default` key `0x35033DB14F5A016E`, 512x256 BC7_UNORM mode 0 64 KiB tiles in `data\ttdb\ui\ttdb_ui.ttpf`) and `vi_katana_wheel_card.dgtex` (REPLACE `GRID_SML_L_WPN_melee_machete` key `0xF2C2DCC9AD9F7330`, 512x256 BC1_UNORM mode 2 4 KiB tiles). Build with `tools\build_katana_ui.py`; the mode-0 tile pattern is VISE `ttpf.cpp` `blockPattern` (`xyxyyxyxyxyx` for 16-byte elements), not the Python 64 KiB `PATTERNS_64K` layout, so keep the tool's tiling self-check.
   - Each ADD record must use the donor slot's **original stock texture** as its template (format, size, mips, mode). Our own 1024×1024 BC7 templates were the long-standing blocker.
   - Keys must sort after the last stock key and satisfy `key & n == shard_index` for sharded pools (e.g. `ttdb_props_1_3` → `key & 3 == 1`).
-  - Confirm `texswap.log` shows `adding ...`, `pool ready: ... added`, `read <key>` with nonzero reads.
+  - Confirm `vise.log` shows `[vise-textures]` `adding ...`, `pool ready: ... added`, `swapped the chunk table ...`, `read <key>` with nonzero reads; for UI replacements expect `replacing ...`/`replaced` lines and reads for the two UI keys.
+- VISE 0.9.x platform features used by VI-Katana: `vise.gameui.text_override(0xED6E6008, "Katana")` renames the stock Machete label while built-in Katana mode is enabled (kept active across a drop so the ground pickup prompt reads Katana; clear with `text_clear` on weapon switch/off/unload). `ENTITY::CREATE_MODEL_SWAP(pos, radius, u64 old, u64 new, true)` swaps `w_me_machete_01` (`vise.mm3_64`) to `vi_katana_prop` in a 60 m radius around the player, refreshed every 25 m and on detected carrier-ownership loss; `REMOVE_MODEL_SWAP` with the same transform on mode-off/unload. A dropped Machete pickup thereby renders as the Katana prop while its pickup data still regrants the Machete carrier. The earlier `vise.item.register_wheel_item` trial was removed: the live 0.9.1 core rejected it with `invalid_arg` (wheel catalog table validation) and it did not change the carrier row icon; UI identity is fixed by the two `.dgtex` replacements instead. Do not load the retired scratch `vise-katana-item.asi` (it writes catalog rows by hand). Runtime textures use VISE 0.9+'s `vise-textures.asi` from `mods/textures/`; never run it beside `texswap.asi`. VISE 0.9.1 Developer SDK ships `vise-mod-test.exe` (used with `tools\run_katana_tests.py --runner ... --lib ... --natives ...`) for the Luau suite; C++ headers are vendored at 0.9.1.
   - Dead ends: patching `platform.ttpf`, Vice-City-Studio, ViceSouls (own overlay renderer, not the native texture store).
 
 ## Starting a new project
@@ -76,10 +78,11 @@ Toolchain: git, Python 3.13 (`PIL`, `numpy`), Node, Rust, VS 2022 Community MSVC
   - VI-Katana: `build\build.cmd` (builds `plugins\vi-katana.asi` + `tests\test_v3.exe`), then `tests\test_v3.exe`; compile and run `tests\test_trace.cpp` when touched (`tests\test_sfx.cpp` was removed with the plugin mixer); `python -I tools\test_katana_sfx.py` (passes on this checkout); `python -I tools\test_katana_pbr.py` (needs VISE `scripts\stream-prop`); `python -I tools\run_katana_tests.py --runner <vise-mod-test.exe> --lib <VISE\scripts\lib> --natives <VISE\profiles\natives.1.0.2.1.json>` once a `vise-mod-test.exe` exists (built from VISE with `VISE_BUILD_LUAU_TESTS=ON`).
 - Compare hashes of every deployed file in `C:\Vidya\vodka\` against source; tell the user to restart the game if a plugin, script or menu registration changed.
 - Report: exact files changed, what was skipped (especially live in-game checks), and remaining risk in plain language.
+- UI texture builds: run `python -I tools\build_katana_ui.py` with `VISE_ROOT` pointing at a VISE 0.9.1 checkout (it imports `scripts\stream-texture`); it self-checks the mode-0 detile roundtrip and rewrites `mods\textures\vi_katana_wheel_{icon,card}.dgtex`.
 
 ## Working style
 
-- Be direct and concise; explain root causes with log evidence (`vise.log`, `texswap.log`, Windows Event Log).
+- Be direct and concise; explain root causes with log evidence (`vise.log`, Windows Event Log).
 - When a previous fix "didn't work", first check whether the deployed copy is stale and whether the logs show the new code running.
 - Use subagents for isolated research/prototypes in `_work\<topic>\`, but finish production wiring, tests, deployment and docs yourself.
 - Ask before destructive or irreversible actions (overwriting stock game files, force-pushing, deleting backups).

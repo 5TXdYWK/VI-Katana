@@ -1,5 +1,6 @@
 """Offline self-checks for the PBR prop, runtime .dgtex textures and Gfx10 tiling."""
 import importlib
+import os
 import struct
 import sys
 from pathlib import Path
@@ -9,7 +10,7 @@ from PIL import Image
 
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parent
-VISE = (ROOT / ".." / "VISE").resolve()
+VISE = Path(os.environ.get("VISE_ROOT", str((ROOT / ".." / "VISE").resolve()))).resolve()
 sys.path.insert(0, str(HERE))
 sys.path.insert(0, str(VISE / "scripts" / "stream-prop"))
 
@@ -58,7 +59,7 @@ def check_dgtex():
         m = re.search(r"_(\d+)_(\d+)\.[^.]+$", Path(rel).name)
         if m:
             assert (key & int(m.group(2))) == int(m.group(1)), f"{logical}: key does not belong to shard {rel}"
-        path = ROOT / "plugins" / "texswap" / f"{logical}.dgtex"
+        path = ROOT / "mods" / "textures" / f"vi_katana_{logical}.dgtex"
         d = path.read_bytes()
         assert d[:4] == b"DGTX" and len(d) >= DGTX_HEAD
         version, action, align, hkey = struct.unpack_from("<IIIQ", d, 4)
