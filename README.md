@@ -41,7 +41,7 @@ Since **1.4.0 (pack API v2)** the runtime is data-driven: other mods register ad
 
 Requirements: **VISE 0.9.x runner** (built/tested against VISE 0.9.1; needs `vise-vfs.asi`, VISE 0.9+'s built-in `vise-textures.asi`, and optionally `vise-menu.asi`), GTA VI Xbox Series **1.0.2.1**. Older VISE 0.7.x still runs the core sword moveset/trace, but the inventory/icon texture replacement and text-label override stay off.
 
-1. Extract `VI-Katana-v1.0.zip` into the VISE root folder: the folder containing `xinput1_4.dll` / `vise_core.dll` (VODKA root, `bin/` on larp-more-better, or the `victory/larp` runner directory). Files land as:
+1. Download `VI-Katana-v1.0.zip` from [Releases](https://github.com/5TXdYWK/VI-Katana/releases/latest) and extract it into the VISE root folder: the folder containing `xinput1_4.dll` / `vise_core.dll` (VODKA root, `bin/` on larp-more-better, or the `victory/larp` runner directory). Files land as:
    ```
    plugins/vi-katana.asi
    mods/textures/vi_katana_{basecolor,normal,specular}.dgtex

@@ -25,7 +25,7 @@ Toolchain: git, Python 3.13 (`PIL`, `numpy`), Node, Rust, VS 2022 Community MSVC
 
 1. After changing anything, copy it into `C:\Vidya\vodka\` at the matching path (scripts → `scripts\`, plugins → `plugins\`, poses/sounds → `scripts\<mod>\...`, stream files → `mods\stream\...`). A "missing menu entry" or "old behavior" is almost always a stale deployed copy — compare `Get-FileHash` source vs deployed before debugging.
 2. Never overwrite a plugin while the game is running. Check `Get-Process vodka` (and the game exe) first; restart the game fully after plugin or menu-registration changes.
-3. Keep the package in sync: rebuild `dist\<Mod>-<version>.zip`, run the project's tests, update the project's `README.md`/docs.
+3. Keep the package in sync: rebuild `dist\<Mod>-<version>.zip`, run the project's tests, update the project's `README.md`/docs. `dist/` is gitignored; ship the zip by uploading it to a GitHub Release (`gh release create v1.0 dist/VI-Katana-v1.0.zip -R 5TXdYWK/VI-Katana`), not by committing it.
 4. Push to `origin main` as a normal fast-forward commit only when asked. Never force-push.
 5. You cannot see the game or hear audio. Say what you could not test and what the risk is, and ask the user to check `vise.log` / in-game behavior.
 
@@ -66,7 +66,7 @@ Toolchain: git, Python 3.13 (`PIL`, `numpy`), Node, Rust, VS 2022 Community MSVC
   - `src\` + `build\build.cmd` — C++ ASI plugin (compiles against `third_party\vise\sdk\include`, outputs `plugins\vi-katana.asi`)
   - `tools\` — Python pipelines; `tests\` — native C++ tests; `scripts\vi_katana\tests\*.test.luau` — offline Luau tests
   - `plugins\`, `mods\stream\`, `scripts\` — built/deployable artifacts at the same relative paths as VODKA
-  - `dist\<Mod>-<version>.zip` — release package (extract into the runner root)
+  - `dist\<Mod>-<version>.zip` - release package (extract into the runner root); upload to GitHub Releases, never commit (gitignored)
   - `docs\` — mod docs + `docs\research\` research notes; scratch goes in `_work\<topic>\` (never commit game files, archives, extracted assets, logs)
 - Sibling pure-Luau mods are separate GitHub repos under `5TXdYWK`, indexed in `5TXdYWK/vise-mods`; use `C:\Vidya\VISE\sdk\luau\vise.d.luau` stubs for API checking.
 - Target VISE 0.7.x (built/tested against 0.7.1) on GTA VI 1.0.2.1 unless the project says otherwise.
